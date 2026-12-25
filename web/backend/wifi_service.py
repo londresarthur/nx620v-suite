@@ -315,6 +315,8 @@ class WifiEngineeringService:
             f"sed -i 's/^Channel=.*/Channel={ch}/' {DAT_5G_PATH}; "
             f"sed -i 's/^VHT_BW=.*/VHT_BW=2/' {DAT_5G_PATH}; "
             f"sed -i 's/^HT_BW=.*/HT_BW=1/' {DAT_5G_PATH}; "
+            f"sed -i 's/^HT_TxStream=.*/HT_TxStream=2/' {DAT_5G_PATH}; "
+            f"sed -i 's/^HT_RxStream=.*/HT_RxStream=2/' {DAT_5G_PATH}; "
             f"sed -i 's/^IEEE80211H=.*/IEEE80211H=1/' {DAT_5G_PATH}; "
             f"sed -i 's/^DfsEnable=.*/DfsEnable=1/' {DAT_5G_PATH}; "
             f"grep -q '^DisableCalFree=' {DAT_5G_PATH} "
@@ -366,6 +368,8 @@ class WifiEngineeringService:
                 f"rm -rf {MISC_RO_BACKUP} {T4_PRIMED_FLAG} {DAT_5G_PRE_T4}; "
                 f"if grep -q '^DisableCalFree=' {DAT_5G_PATH} 2>/dev/null; then "
                 f"sed -i 's/^DisableCalFree=.*/DisableCalFree=0/' {DAT_5G_PATH}; fi; "
+                f"sed -i 's/^HT_TxStream=.*/HT_TxStream=4/' {DAT_5G_PATH} 2>/dev/null || true; "
+                f"sed -i 's/^HT_RxStream=.*/HT_RxStream=4/' {DAT_5G_PATH} 2>/dev/null || true; "
                 f'mount | grep "{MISC_RO_DIR}"'
             )
             out = self.ssh.run_shell(cleanup_cmd, timeout=15.0)

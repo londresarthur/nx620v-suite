@@ -4,7 +4,15 @@ Registro de todas as alterações relevantes do projeto **nx620v-suite**, organi
 
 ---
 
-## 2026-12-25 — Wi-Fi 5 GHz 160 MHz (MT7915): diagnóstico de causa raiz e receita BASE 2 em RAM (PER < 1%)
+## 2026-12-25 — Wi-Fi 5 GHz 160 MHz (BASE 2): anúncio 802.11 honesto 2×2 / 2402 Mbps mantendo EEPROM 4×4
+
+### Corrigido & Melhorado
+- **Beacons 802.11 agora anunciam `MIMO 2×2 / 2402 Mbps` em 160 MHz** (`web/backend/wifi_service.py`, `cli/nx620v_suite.py`): adicionados `HT_TxStream=2` e `HT_RxStream=2` no `mt7915.dbdc.b1.dat` ao aplicar a receita BASE 2 — mantendo **`0x190=0x64` (`4×4`) na EEPROM** para preservar os 4 caminhos RF/PA balanceados de `Sx[0]+Sx[1]`. Elimina o falso anúncio `MIMO 4×4 / PHY 4804 Mbps` em scanners (WiFiman) e sounding `4×2` para clientes 3×3/4×4, com A/B controlado no mesmo ponto (`-37 dBm`) confirmando zero penalidade de PER (**3,08% vs 3,60% PER**; **91,7 vs 83,8 Mbps**). Ao reverter para 80 MHz (`restore_stock_5g_eeprom` / `wifi-160 --revert`), `HT_TxStream=4` e `HT_RxStream=4` são restaurados automaticamente.
+- Documentação atualizada em `docs/how-to/wifi-160mhz-mt7915.md` e `docs/explanation/arquitetura-e-engenharia-reversa.md`.
+
+---
+
+## `22350d4` — 2026-12-25 — Wi-Fi 5 GHz 160 MHz (MT7915): diagnóstico de causa raiz e receita BASE 2 em RAM (PER < 1%)
 
 ### Descoberta técnica e investigação de bancada
 - **Causa raiz da queda de velocidade em 160 MHz no TP-Link NX620v**: com captura de logs internos do firmware N9 (`fwlog=0:2` + `fw_dbg=15`), desmontagem do `mt_wifi.ko` (`cal_free_data_get`, `rtmp_ee_load_from_bin`) e testes A/B controlados após reboot a frio, comprovou-se que a EEPROM 5 GHz de fábrica (`/var/run/misc/misc_ro/0x01A40000`) habilita `5GePA[1]/5GeLNA[1]/TSSI[2]` (`0x196=0x3f`, `0x197=0x15`, `0x198=0x0d`), mas deixa toda a região de Pre-Cal DPD (`0x0e00..0x8000`, `0x0062=0x00`) zerada. Em boot frio em `BW=3` (duplo sintetizador `Sx[0]+Sx[1]`), o N9 imprime `Bypass load DPD !` e encerra `halPhyCalSwChCal` em 14 ms, deixando a SRAM TX/DPD descalibrada (`HE 160M 1S MCS0` com 98,2% PER; downlink travado em 11–46 Mbps / `1S-MCS0/1`, mesmo aplicando o mod `2×2` `0x190=0x52` sozinho).

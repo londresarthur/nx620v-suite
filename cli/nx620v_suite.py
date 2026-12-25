@@ -319,6 +319,8 @@ def cmd_wifi_160(
                 'if mount | grep -q "tmpfs on /var/run/misc/misc_ro"; then umount /var/run/misc/misc_ro 2>&1 || true; fi',
                 "rm -rf /tmp/nx620v_misc_ro_orig /tmp/nx620v_160_t4_primed /tmp/nx620v_b1.dat.pre_t4",
                 "sed -i 's/^VHT_BW=.*/VHT_BW=1/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
+                "sed -i 's/^HT_TxStream=.*/HT_TxStream=4/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
+                "sed -i 's/^HT_RxStream=.*/HT_RxStream=4/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
                 "if grep -q '^DisableCalFree=' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat; then sed -i 's/^DisableCalFree=.*/DisableCalFree=0/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat; fi",
                 "/sbin/ifconfig rai6 down 2>/dev/null || true; /sbin/ifconfig rai0 down; sleep 2",
                 "/sbin/ifconfig rai0 up; /sbin/ifconfig rai6 up 2>/dev/null || true; sleep 2",
@@ -381,7 +383,7 @@ def cmd_wifi_160(
     else:
         print("[2/3] Primer T4 já ativo neste boot (use --reprime para forçar nova calibração).")
 
-    print(f"[3/3] Aplicando receita BASE 2 (0x52=0x96, 0x197=0x00, DisableCalFree=1, 4x4, BF ON, TxPower=100%) no CH {channel}...")
+    print(f"[3/3] Aplicando receita BASE 2 (0x52=0x96, 0x197=0x00, DisableCalFree=1, EEPROM 4x4 + Beacon 2x2, BF ON, TxPower=100%) no CH {channel}...")
     out_f = modem.run_shell(
         [
             'mount | grep -q "tmpfs on /var/run/misc/misc_ro" || exit 31',
@@ -393,6 +395,8 @@ def cmd_wifi_160(
             f"sed -i 's/^Channel=.*/Channel={channel}/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
             "sed -i 's/^VHT_BW=.*/VHT_BW=2/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
             "sed -i 's/^HT_BW=.*/HT_BW=1/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
+            "sed -i 's/^HT_TxStream=.*/HT_TxStream=2/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
+            "sed -i 's/^HT_RxStream=.*/HT_RxStream=2/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
             "sed -i 's/^IEEE80211H=.*/IEEE80211H=1/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
             "sed -i 's/^DfsEnable=.*/DfsEnable=1/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
             "grep -q '^DisableCalFree=' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat "

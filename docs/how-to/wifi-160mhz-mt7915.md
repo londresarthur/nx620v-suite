@@ -32,8 +32,9 @@ Toda a operação roda em um `tmpfs` de 2 MB montado sobre `/var/run/misc/misc_r
    Restaura a EEPROM original no `tmpfs` (religando `5GePA=0x3f` e `5GeLNA=0x0d` e **mantendo `4×4` `0x190=0x64`**) e aplica apenas **2 bytes**:
    - `0x052 = 0x96` (junto com `DisableCalFree=1` em `/var/Wireless/RT2860AP/mt7915.dbdc.b1.dat`)
    - `0x197 = 0x00` (`eTSSI OFF` — transmissão em malha aberta estável)
-3. **Preservação integral dos recursos Wi-Fi 6 de fábrica:**
-   Mantém `4×4` (`0x190=0x64`), **`TxPower=100%`**, **Explicit & Implicit Beamforming ON** (`ETxBfEnCond=1`, `ITxBfEn=1`, `TBF_HE=1`), **`SKUCtrl=1`**, `MU-OFDMA/MU-MIMO=1`, `SCS=1`, `A-MSDU=1` e `HtBaWinSize=256`.
+3. **Anúncio 802.11 honesto (`2×2 / 2402 Mbps`) + preservação dos recursos Wi-Fi 6:**
+   Define `HT_TxStream=2` e `HT_RxStream=2` no `.dat` enquanto **mantém `0x190=0x64` (`4×4`) na EEPROM** — assim os 4 caminhos RF/PA de `Sx[0]+Sx[1]` continuam ativos e balanceados no hardware, mas os beacons anunciam corretamente **MIMO 2×2 / PHY 2402 Mbps** (evitando falso anúncio `4×4 / 4804 Mbps` em apps como WiFiman ou sounding `4×2` para clientes 3×3/4×4). Em A/B controlado no mesmo ponto (`-37 dBm`), `HT_TxStream=2` foi inclusive ligeiramente melhor que `HT_TxStream=4` (**3,08% vs 3,60% PER**; **91,7 vs 83,8 Mbps**). Ao voltar para 80 MHz, `HT_TxStream=4 / HT_RxStream=4` é restaurado automaticamente.
+   Mantém intactos **`TxPower=100%`**, **Explicit & Implicit Beamforming ON** (`ETxBfEnCond=1`, `ITxBfEn=1`, `TBF_HE=1`), **`SKUCtrl=1`**, `MU-OFDMA/MU-MIMO=1`, `SCS=1`, `A-MSDU=1` e `HtBaWinSize=256`.
 
 ### Resultados reais medidos em bancada (Canal 36 vs controle)
 
@@ -117,7 +118,7 @@ cp /tmp/nx620v_misc_ro_orig/0x01A40000 /var/run/misc/misc_ro/0x01A40000
 chmod 644 /var/run/misc/misc_ro/0x01A40000
 echo -ne "\x96" | dd of=/var/run/misc/misc_ro/0x01A40000 bs=1 seek=$((0x52)) conv=notrunc 2>/dev/null
 echo -ne "\x00" | dd of=/var/run/misc/misc_ro/0x01A40000 bs=1 seek=$((0x197)) conv=notrunc 2>/dev/null
-sed -i 's/^Channel=.*/Channel=36/; s/^VHT_BW=.*/VHT_BW=2/; s/^HT_BW=.*/HT_BW=1/; s/^IEEE80211H=.*/IEEE80211H=1/; s/^DfsEnable=.*/DfsEnable=1/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat
+sed -i 's/^Channel=.*/Channel=36/; s/^VHT_BW=.*/VHT_BW=2/; s/^HT_BW=.*/HT_BW=1/; s/^HT_TxStream=.*/HT_TxStream=2/; s/^HT_RxStream=.*/HT_RxStream=2/; s/^IEEE80211H=.*/IEEE80211H=1/; s/^DfsEnable=.*/DfsEnable=1/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat
 grep -q '^DisableCalFree=' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat && sed -i 's/^DisableCalFree=.*/DisableCalFree=1/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat || echo 'DisableCalFree=1' >> /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat
 ifconfig rai6 down; ifconfig rai0 down; sleep 2; ifconfig rai0 up; ifconfig rai6 up; sleep 3
 iwpriv rai0 set HtBw=1; iwpriv rai0 set VhtBw=2; iwpriv rai0 set Channel=36
@@ -137,7 +138,7 @@ Para reverter manualmente sem reboot:
 ```sh
 umount /var/run/misc/misc_ro
 rm -rf /tmp/nx620v_misc_ro_orig /tmp/nx620v_160_t4_primed /tmp/nx620v_b1.dat.pre_t4
-sed -i 's/^VHT_BW=.*/VHT_BW=1/; s/^DisableCalFree=.*/DisableCalFree=0/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat
+sed -i 's/^VHT_BW=.*/VHT_BW=1/; s/^HT_TxStream=.*/HT_TxStream=4/; s/^HT_RxStream=.*/HT_RxStream=4/; s/^DisableCalFree=.*/DisableCalFree=0/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat
 ifconfig rai6 down; ifconfig rai0 down; sleep 2; ifconfig rai0 up; ifconfig rai6 up
 ```
 
