@@ -316,6 +316,8 @@ def cmd_wifi_160(
             [
                 'mount | grep "/var/run/misc/misc_ro"',
                 '[ -f /tmp/nx620v_160_t4_primed ] && echo "T4_PRIMED=1" || echo "T4_PRIMED=0"',
+                '[ -f /tmp/nx620v_160_t4_primed_cen50 ] && echo "T4_PRIMED_CEN50=1" || echo "T4_PRIMED_CEN50=0"',
+                '[ -f /tmp/nx620v_160_t4_primed_cen114 ] && echo "T4_PRIMED_CEN114=1" || echo "T4_PRIMED_CEN114=0"',
                 'grep -E "^(Channel|VHT_BW|TxPower|HT_TxStream|DisableCalFree|ETxBfEnCond|ITxBfEn|SKUenable)=" /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat',
                 "/usr/sbin/iwpriv rai0 e2p 52",
                 "/usr/sbin/iwpriv rai0 e2p 190",
@@ -335,7 +337,7 @@ trap '' HUP
 PATH=/usr/sbin:/sbin:/usr/bin:/bin
 export PATH
 if mount | grep -q "tmpfs on /var/run/misc/misc_ro"; then umount /var/run/misc/misc_ro 2>/dev/null || true; fi
-rm -rf /tmp/nx620v_misc_ro_orig /tmp/nx620v_160_t4_primed /tmp/nx620v_b1.dat.base /tmp/nx620v_160.status
+rm -rf /tmp/nx620v_misc_ro_orig /tmp/nx620v_160_t4_primed /tmp/nx620v_160_t4_primed_cen50 /tmp/nx620v_160_t4_primed_cen114 /tmp/nx620v_b1.dat.base /tmp/nx620v_160.status
 DAT_FILE="/var/Wireless/RT2860AP/mt7915.dbdc.b1.dat"
 sed -i 's/^VHT_BW=.*/VHT_BW=1;1;1;1;1;1;1/' "$DAT_FILE" 2>/dev/null || true
 sed -i 's/^HT_TxStream=.*/HT_TxStream=4/' "$DAT_FILE" 2>/dev/null || true
@@ -359,7 +361,7 @@ for ifc in $UP_IFACES; do [ "$ifc" = "rai0" ] && continue; /sbin/ifconfig "$ifc"
                 "NXREV_EOF",
                 "chmod +x /tmp/nx620v_revert_160.sh",
                 "(/bin/sh /tmp/nx620v_revert_160.sh </dev/null >/tmp/nx620v_revert_160.log 2>&1 &)",
-                "sleep 0.3; echo REVERT_DISPATCHED",
+                "sleep 1; echo REVERT_DISPATCHED",
             ],
             timeout=15.0,
         )
@@ -389,6 +391,7 @@ E2P_ORIG="$MISC_BAK/0x01A40000"
 DAT_FILE="/var/Wireless/RT2860AP/mt7915.dbdc.b1.dat"
 DAT_BASE="/tmp/nx620v_b1.dat.base"
 PRIMED_FLAG="/tmp/nx620v_160_t4_primed"
+PRIMED_BLK_FLAG="/tmp/nx620v_160_t4_primed_cen{cen160}"
 STATUS_FILE="/tmp/nx620v_160.status"
 LOCK_DIR="/tmp/nx620v_160.lockdir"
 if [ -d "$LOCK_DIR" ]; then
@@ -407,10 +410,10 @@ wait_dfs_cac_done() {{
         M="NXCAC_$$_$w"
         echo "$M" > /dev/kmsg 2>/dev/null || true
         /usr/sbin/iwpriv rai0 set ShowDfsRDMode=1 >/dev/null 2>&1 || true
-        sleep 0.25
+        sleep 1
         RDM=$(dmesg | tail -n 80 | awk -v m="$M" 'index($0,m){{f=1;next}} f{{print}}' | grep -E 'RDMode\\[0\\]=0|RDMode: 0' || true)
         [ -n "$RDM" ] && return 0
-        sleep 5; w=$((w + 5))
+        sleep 4; w=$((w + 5))
     done
     return 1
 }}
@@ -428,8 +431,8 @@ mount | grep -q "tmpfs on $MISC_DIR" && [ -f "$E2P_ORIG" ] || exit 14
 UP_IFACES=$(get_5g_up_ifaces)
 case " $UP_IFACES " in *" rai0 "*) ;; *) UP_IFACES="rai0 $UP_IFACES" ;; esac
 cp "$DAT_FILE" "$DAT_BASE"
-if [ "$FORCE_REPRIME" = "1" ] || [ ! -f "$PRIMED_FLAG" ]; then
-    set_status "PRIMING_T4" "calibrando SRAM N9 legalmente pos-CAC DFS (CH $TARGET_CH)"
+if [ "$FORCE_REPRIME" = "1" ] || [ ! -f "$PRIMED_BLK_FLAG" ]; then
+    set_status "PRIMING_T4" "calibrando SRAM N9 legalmente pos-CAC DFS (CH $TARGET_CH / cen $CEN160)"
     cp "$E2P_ORIG" "$E2P_FILE"; chmod 644 "$E2P_FILE"
     echo -ne "\\x00" | dd of="$E2P_FILE" bs=1 seek=$((0x196)) conv=notrunc 2>/dev/null
     echo -ne "\\x00" | dd of="$E2P_FILE" bs=1 seek=$((0x197)) conv=notrunc 2>/dev/null
@@ -441,7 +444,7 @@ if [ "$FORCE_REPRIME" = "1" ] || [ ! -f "$PRIMED_FLAG" ]; then
     sleep 1
     /usr/sbin/iwpriv rai0 set PhyChannel="1-1-1-2-$EXT_CHA-$TARGET_CH-$CEN80-0-2-2-$CEN80-0" >/dev/null 2>&1 || true; sleep 1
     /usr/sbin/iwpriv rai0 set PhyChannel="1-1-2-3-$EXT_CHA-$TARGET_CH-$CEN160-0-2-3-$CEN160-0" >/dev/null 2>&1 || true; sleep 2
-    touch "$PRIMED_FLAG"
+    touch "$PRIMED_FLAG" "$PRIMED_BLK_FLAG"
 fi
 set_status "APPLYING_160" "aplicando 160 MHz CH $TARGET_CH"
 cp "$DAT_BASE" "$DAT_FILE"; cp "$E2P_ORIG" "$E2P_FILE"; chmod 644 "$E2P_FILE"
@@ -469,7 +472,7 @@ set_status "DONE" "ch=$TARGET_CH"
             "NX160_EOF",
             "chmod +x /tmp/nx620v_apply_160.sh",
             "(/bin/sh /tmp/nx620v_apply_160.sh </dev/null >/tmp/nx620v_160.log 2>&1 &)",
-            "sleep 0.3; echo APPLY_160_DISPATCHED",
+            "sleep 1; echo APPLY_160_DISPATCHED",
         ],
         timeout=15.0,
     )
@@ -707,6 +710,13 @@ def _diag_build_hints(bundle: Dict[str, Any]) -> List[str]:
         hints.append(f"Rádio 5 GHz NÃO está em 160 MHz (BW atual: {d5.get('bw') or 'desconhecido'}).")
     if d5.get("is_160mhz") and not se.get("t4_primed"):
         hints.append("Primer T4 não consta como executado neste boot (/tmp/nx620v_160_t4_primed ausente) — SRAM N9 pode estar descalibrada.")
+    elif d5.get("is_160mhz") and d5.get("cen_ch") in (50, 114):
+        primed_blks = se.get("t4_primed_blocks") or []
+        if primed_blks and d5["cen_ch"] not in primed_blks:
+            hints.append(
+                f"Bloco 160 MHz atual (cen={d5['cen_ch']}) ainda não passou pelo primer T4 dedicado "
+                f"(blocos calibrados: {primed_blks}) — reaplicar 160 MHz neste bloco pode ganhar +70 Mbps e reduzir o PER."
+            )
     e197 = e2p.get("0x0197", "")
     if d5.get("is_160mhz") and e197 and not e197.endswith("00"):
         hints.append(f"eTSSI ainda ativo (e2p 0x0197={e197}) — pode causar oscilação de ganho/PER alto em 160 MHz.")
@@ -830,8 +840,10 @@ def cmd_wifi_diag(
 
     def _dmesg_mark(cmd: str, tail_n: int = 350, wait_s: float = 0.25) -> str:
         mark = f"NXDIAG_{uuid.uuid4().hex[:6]}"
+        us = max(100000, int(round(wait_s * 1_000_000)))
+        sleep_cmd = f"sleep {int(round(wait_s))}" if wait_s >= 1.0 else f"(usleep {us} 2>/dev/null || sleep 1)"
         raw = modem.run_shell(
-            [f'echo "{mark}" > /dev/kmsg 2>/dev/null || true; {cmd}; sleep {wait_s:.2f}; dmesg | tail -n {int(tail_n)}'],
+            [f'echo "{mark}" > /dev/kmsg 2>/dev/null || true; {cmd}; {sleep_cmd}; dmesg | tail -n {int(tail_n)}'],
             timeout=14.0,
         )
         return raw.rsplit(mark, 1)[-1].strip() if mark in raw else raw.strip()
@@ -855,6 +867,8 @@ def cmd_wifi_diag(
         'echo "__D_MNT__"; mount 2>/dev/null | grep -E "misc_ro|Wireless"; '
         'echo "__D_MD5__"; md5sum /var/run/misc/misc_ro/0x01A40000 /tmp/nx620v_misc_ro_orig/0x01A40000 2>/dev/null || true; '
         'echo "T4_PRIMED=$([ -f /tmp/nx620v_160_t4_primed ] && echo 1 || echo 0)"; '
+        'echo "T4_PRIMED_50=$([ -f /tmp/nx620v_160_t4_primed_cen50 ] && echo 1 || echo 0)"; '
+        'echo "T4_PRIMED_114=$([ -f /tmp/nx620v_160_t4_primed_cen114 ] && echo 1 || echo 0)"; '
         'echo "__D_STAT160__"; cat /tmp/nx620v_160.status 2>/dev/null || true; '
         'echo "__D_LOG160__"; tail -n 120 /tmp/nx620v_160.log 2>/dev/null || true; '
         'echo "__D_E2P_KEY__"; '
@@ -1029,6 +1043,9 @@ def cmd_wifi_diag(
             "misc_ro_mount": _sec("MNT"),
             "eeprom_md5": _sec("MD5"),
             "t4_primed": "T4_PRIMED=1" in _sec("MD5"),
+            "t4_primed_blocks": [
+                b for b, tag in ((50, "T4_PRIMED_50=1"), (114, "T4_PRIMED_114=1")) if tag in _sec("MD5")
+            ],
             "script_status_160": _sec("STAT160"),
             "script_log_160_tail": _sec("LOG160").splitlines()[-60:],
             "e2p_key_regs": e2p_key,

@@ -46,6 +46,8 @@ EEPROM_5G_ORIG = f"{MISC_RO_BACKUP}/0x01A40000"
 DAT_5G_PATH = "/var/Wireless/RT2860AP/mt7915.dbdc.b1.dat"
 DAT_5G_BASE = "/tmp/nx620v_b1.dat.base"
 T4_PRIMED_FLAG = "/tmp/nx620v_160_t4_primed"
+T4_PRIMED_CEN50_FLAG = "/tmp/nx620v_160_t4_primed_cen50"
+T4_PRIMED_CEN114_FLAG = "/tmp/nx620v_160_t4_primed_cen114"
 APPLY_SCRIPT_PATH = "/tmp/nx620v_apply_160.sh"
 REVERT_SCRIPT_PATH = "/tmp/nx620v_revert_160.sh"
 STATUS_160_FILE = "/tmp/nx620v_160.status"
@@ -101,6 +103,7 @@ E2P_ORIG="{EEPROM_5G_ORIG}"
 DAT_FILE="{DAT_5G_PATH}"
 DAT_BASE="{DAT_5G_BASE}"
 PRIMED_FLAG="{T4_PRIMED_FLAG}"
+PRIMED_BLK_FLAG="{T4_PRIMED_FLAG}_cen{cen160}"
 STATUS_FILE="{STATUS_160_FILE}"
 CANCEL_FILE="{CANCEL_160_FILE}"
 LOCK_DIR="{LOCK_160_DIR}"
@@ -138,12 +141,12 @@ wait_dfs_cac_done() {{
         M="NXCAC_$$_$w"
         echo "$M" > /dev/kmsg 2>/dev/null || true
         /usr/sbin/iwpriv rai0 set ShowDfsRDMode=1 >/dev/null 2>&1 || true
-        sleep 0.25
+        sleep 1
         RDM=$(dmesg | tail -n 80 | awk -v m="$M" 'index($0,m){{f=1;next}} f{{print}}' | grep -E 'RDMode\\[0\\]=0|RDMode: 0' || true)
         if [ -n "$RDM" ]; then
             return 0
         fi
-        sleep 5
+        sleep 4
         w=$((w + 5))
     done
     return 1
@@ -223,8 +226,8 @@ case " $UP_IFACES " in
 esac
 cp "$DAT_FILE" "$DAT_BASE"
 
-if [ "$FORCE_REPRIME" = "1" ] || [ ! -f "$PRIMED_FLAG" ]; then
-    set_status "PRIMING_T4" "calibrando SRAM N9 legalmente pos-CAC DFS (CH $TARGET_CH)"
+if [ "$FORCE_REPRIME" = "1" ] || [ ! -f "$PRIMED_BLK_FLAG" ]; then
+    set_status "PRIMING_T4" "calibrando SRAM N9 legalmente pos-CAC DFS (CH $TARGET_CH / cen $CEN160)"
     cp "$E2P_ORIG" "$E2P_FILE"
     chmod 644 "$E2P_FILE"
     echo -ne "\\x00" | dd of="$E2P_FILE" bs=1 seek=$((0x196)) conv=notrunc 2>/dev/null
@@ -253,7 +256,7 @@ if [ "$FORCE_REPRIME" = "1" ] || [ ! -f "$PRIMED_FLAG" ]; then
     sleep 1
     /usr/sbin/iwpriv rai0 set PhyChannel="1-1-2-3-$EXT_CHA-$TARGET_CH-$CEN160-0-2-3-$CEN160-0" >/dev/null 2>&1 || true
     sleep 2
-    touch "$PRIMED_FLAG"
+    touch "$PRIMED_FLAG" "$PRIMED_BLK_FLAG"
 fi
 
 set_status "APPLYING_160" "aplicando perfil calibrado 160 MHz CH $TARGET_CH"
@@ -322,7 +325,7 @@ STATUS_FILE="{STATUS_160_FILE}"
 if mount | grep -q "tmpfs on $MISC_DIR"; then
     umount "$MISC_DIR" 2>/dev/null || true
 fi
-rm -rf "$MISC_BAK" "$PRIMED_FLAG" "$DAT_BASE" "$STATUS_FILE"
+rm -rf "$MISC_BAK" "$PRIMED_FLAG" "${{PRIMED_FLAG}}_cen50" "${{PRIMED_FLAG}}_cen114" "$DAT_BASE" "$STATUS_FILE"
 
 if [ "$WAIT_COS" = "1" ]; then
     i=0
@@ -495,6 +498,11 @@ def parse_base2_status(raw: str) -> Dict[str, Any]:
     """Interpreta saída de diagnóstico RAM/EEPROM do patch 160 MHz."""
     tmpfs_mounted = "TMPFS=1" in raw
     t4_primed = "PRIMED=1" in raw
+    primed_blocks: List[int] = []
+    if "PRIMED_50=1" in raw:
+        primed_blocks.append(50)
+    if "PRIMED_114=1" in raw:
+        primed_blocks.append(114)
     applying = "LOCKED=1" in raw
     m52 = re.search(r"\[0x0052\]\s*:\s*(0x[0-9A-Fa-f]+)", raw)
     m190 = re.search(r"\[0x0190\]\s*:\s*(0x[0-9A-Fa-f]+)", raw)
@@ -511,14 +519,15 @@ def parse_base2_status(raw: str) -> Dict[str, Any]:
     # e2p 52 retorna word 16-bit (ex.: 0x0096); e2p 197 retorna 0x0D00 (byte baixo 0x00 = eTSSI OFF)
     e2p_52_ok = e2p_52.endswith("96")
     e2p_197_ok = e2p_197.endswith("00")
-    active = bool(tmpfs_mounted and t4_primed and e2p_52_ok and e2p_197_ok and not applying)
+    active = bool(tmpfs_mounted and (t4_primed or primed_blocks) and e2p_52_ok and e2p_197_ok and not applying)
     return {
         "active": active,
         "applying": applying,
         "state": state,
         "detail": detail,
         "tmpfs_mounted": tmpfs_mounted,
-        "t4_primed": t4_primed,
+        "t4_primed": bool(t4_primed or primed_blocks),
+        "t4_primed_blocks": primed_blocks,
         "e2p_52": e2p_52,
         "e2p_190": e2p_190,
         "e2p_197": e2p_197,
@@ -558,7 +567,7 @@ class WifiEngineeringService:
                 "reapplied_count": self.reapplied_count,
                 "last_reapplied_at": self.last_reapplied_at,
                 "last_reapply_reason": self.last_reapply_reason,
-                "cooldown_remaining": max(0, int(130 - (time.time() - self._last_enforce_ts)))
+                "cooldown_remaining": max(0, int(210 - (time.time() - self._last_enforce_ts)))
                 if self._last_enforce_ts
                 else 0,
             }
@@ -580,6 +589,8 @@ class WifiEngineeringService:
             cmd = (
                 f'mount | grep -q "tmpfs on {MISC_RO_DIR}" && echo "TMPFS=1" || echo "TMPFS=0"; '
                 f'[ -f {T4_PRIMED_FLAG} ] && echo "PRIMED=1" || echo "PRIMED=0"; '
+                f'[ -f {T4_PRIMED_CEN50_FLAG} ] && echo "PRIMED_50=1" || echo "PRIMED_50=0"; '
+                f'[ -f {T4_PRIMED_CEN114_FLAG} ] && echo "PRIMED_114=1" || echo "PRIMED_114=0"; '
                 f'if [ -d {LOCK_160_DIR} ] && kill -0 "$(cat {LOCK_160_DIR}/pid 2>/dev/null)" 2>/dev/null; then echo "LOCKED=1"; else echo "LOCKED=0"; fi; '
                 f'grep -q "^DisableCalFree=1" {DAT_5G_PATH} 2>/dev/null && echo "DCF=1" || echo "DCF=0"; '
                 f'cat {STATUS_160_FILE} 2>/dev/null || true; '
@@ -616,7 +627,7 @@ class WifiEngineeringService:
             f"{eof}\n"
             f"chmod +x {APPLY_SCRIPT_PATH}\n"
             f"(/bin/sh {APPLY_SCRIPT_PATH} </dev/null >{LOG_160_FILE} 2>&1 &)\n"
-            "sleep 0.3\n"
+            "sleep 1\n"
             "echo DISPATCH_160_OK"
         )
         out = self.ssh.run_shell(launch_cmd, timeout=15.0)
@@ -651,7 +662,7 @@ class WifiEngineeringService:
             if not reload_iface:
                 cleanup_cmd = (
                     f'if mount | grep -q "tmpfs on {MISC_RO_DIR}"; then umount {MISC_RO_DIR} 2>&1 || true; fi; '
-                    f"rm -rf {MISC_RO_BACKUP} {T4_PRIMED_FLAG} {DAT_5G_BASE} {STATUS_160_FILE}; "
+                    f"rm -rf {MISC_RO_BACKUP} {T4_PRIMED_FLAG} {T4_PRIMED_CEN50_FLAG} {T4_PRIMED_CEN114_FLAG} {DAT_5G_BASE} {STATUS_160_FILE}; "
                     f"if grep -q '^DisableCalFree=' {DAT_5G_PATH} 2>/dev/null; then "
                     f"sed -i 's/^DisableCalFree=.*/DisableCalFree=0/' {DAT_5G_PATH}; fi; "
                     f"sed -i 's/^HT_TxStream=.*/HT_TxStream=4/' {DAT_5G_PATH} 2>/dev/null || true; "
@@ -680,7 +691,7 @@ class WifiEngineeringService:
                 f"{eof}\n"
                 f"chmod +x {REVERT_SCRIPT_PATH}\n"
                 f"(/bin/sh {REVERT_SCRIPT_PATH} </dev/null >/tmp/nx620v_revert_160.log 2>&1 &)\n"
-                "sleep 0.3\n"
+                "sleep 1\n"
                 "echo DISPATCH_REVERT_OK"
             )
             out = self.ssh.run_shell(launch_cmd, timeout=15.0)
@@ -744,8 +755,10 @@ class WifiEngineeringService:
 
             if calibrate_base2:
                 cur_b2 = self.read_base2_status()
-                if not force_reprime and not wait_cos and cur_b2.get("active"):
-                    # Caminho rápido: SRAM já calibrada e perfil 160 MHz ativo em RAM -> só troca canal/BW via iwpriv
+                target_cen = 114 if ch >= 100 else 50
+                block_primed = target_cen in (cur_b2.get("t4_primed_blocks") or [])
+                if not force_reprime and not wait_cos and cur_b2.get("active") and block_primed:
+                    # Caminho rápido: SRAM do bloco alvo (cen50/cen114) já calibrada e perfil 160 MHz ativo em RAM
                     out = self.ssh.run_shell(
                         f"/usr/sbin/iwpriv rai0 set HtBw=1 2>&1; "
                         f"/usr/sbin/iwpriv rai0 set VhtBw=2 2>&1; "
@@ -756,7 +769,7 @@ class WifiEngineeringService:
                     if re.search(r"Invalid|not found|No such device|failed", out_clean, re.I):
                         raise RuntimeError(f"iwpriv rejeitou configuração 160 MHz: {out_clean}")
                 else:
-                    ran_t4 = bool(force_reprime or not cur_b2.get("t4_primed"))
+                    ran_t4 = bool(force_reprime or not block_primed)
                     self._dispatch_apply_160_script(
                         channel=ch,
                         force_reprime=force_reprime,
@@ -1250,10 +1263,12 @@ class WifiEngineeringService:
 
     def _dmesg_after_mark(self, cmd: str, tail_lines: int = 350, wait_s: float = 0.25, timeout: float = 12.0) -> str:
         mark = f"NXDIAG_{uuid.uuid4().hex[:6]}"
+        us = max(100000, int(round(wait_s * 1_000_000)))
+        sleep_cmd = f"sleep {int(round(wait_s))}" if wait_s >= 1.0 else f"(usleep {us} 2>/dev/null || sleep 1)"
         raw = self.ssh.run_shell(
             f'echo "{mark}" > /dev/kmsg 2>/dev/null || true; '
             f"{cmd}; "
-            f"sleep {wait_s:.2f}; "
+            f"{sleep_cmd}; "
             f"dmesg | tail -n {int(tail_lines)}",
             timeout=timeout,
             retry=True,
@@ -1310,6 +1325,8 @@ class WifiEngineeringService:
                 'echo "__D_MD5__"; '
                 f'md5sum "{EEPROM_5G_FILE}" "{EEPROM_5G_ORIG}" 2>/dev/null || true; '
                 f'echo "T4_PRIMED=$([ -f "{T4_PRIMED_FLAG}" ] && echo 1 || echo 0)"; '
+                f'echo "T4_PRIMED_50=$([ -f "{T4_PRIMED_CEN50_FLAG}" ] && echo 1 || echo 0)"; '
+                f'echo "T4_PRIMED_114=$([ -f "{T4_PRIMED_CEN114_FLAG}" ] && echo 1 || echo 0)"; '
                 'echo "__D_STAT160__"; '
                 f'cat "{STATUS_160_FILE}" 2>/dev/null || true; '
                 'echo "__D_LOG160__"; '
@@ -1519,6 +1536,9 @@ class WifiEngineeringService:
                     "misc_ro_mount": _sec("MNT"),
                     "eeprom_md5": _sec("MD5"),
                     "t4_primed": "T4_PRIMED=1" in _sec("MD5"),
+                    "t4_primed_blocks": [
+                        b for b, tag in ((50, "T4_PRIMED_50=1"), (114, "T4_PRIMED_114=1")) if tag in _sec("MD5")
+                    ],
                     "script_status_160": _sec("STAT160"),
                     "script_log_160_tail": _sec("LOG160").splitlines()[-60:],
                     "e2p_key_regs": e2p_key,
@@ -1774,6 +1794,13 @@ def build_wifi_diag_hints(bundle: Dict[str, Any]) -> List[str]:
         hints.append(f"Rádio 5 GHz NÃO está em 160 MHz (BW atual: {d5.get('bw') or 'desconhecido'}).")
     if d5.get("is_160mhz") and not se.get("t4_primed"):
         hints.append("Primer T4 não consta como executado neste boot (/tmp/nx620v_160_t4_primed ausente) — SRAM N9 pode estar descalibrada.")
+    elif d5.get("is_160mhz") and d5.get("cen_ch") in (50, 114):
+        primed_blks = se.get("t4_primed_blocks") or []
+        if primed_blks and d5["cen_ch"] not in primed_blks:
+            hints.append(
+                f"Bloco 160 MHz atual (cen={d5['cen_ch']}) ainda não passou pelo primer T4 dedicado "
+                f"(blocos calibrados: {primed_blks}) — reaplicar 160 MHz neste bloco pode ganhar +70 Mbps e reduzir o PER."
+            )
     e197 = e2p.get("0x0197", "")
     if d5.get("is_160mhz") and e197 and not e197.endswith("00"):
         hints.append(f"eTSSI ainda ativo (e2p 0x0197={e197}) — pode causar oscilação de ganho/PER alto em 160 MHz.")

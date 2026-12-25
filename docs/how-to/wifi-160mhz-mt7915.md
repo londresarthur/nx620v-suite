@@ -26,8 +26,8 @@ O motivo físico está na combinação de **três fatores**:
 
 Toda a operação roda em um `tmpfs` de 2 MB montado sobre `/var/run/misc/misc_ro`, deixando a partição UBI de fábrica (`ubi1:misc_ro`, montada em `ro`) **completamente intacta**. Qualquer reboot ou reversão restaura o roteador 100% ao estado original de fábrica.
 
-1. **Primer de calibração `T4` pós-boot 100% legal com DFS ativo (`DfsEnable=1, IEEE80211H=1`):**
-   Monta `tmpfs` em `/var/run/misc/misc_ro`, zera temporariamente `0x196/0x197/0x198 = 0x00` (`5GePA=0`, `5GeLNA=0`, `TSSI=0`), sobe `rai0` em `BW=3` **com `IEEE80211H=1` e `DfsEnable=1`** (zero transmissão ilegal durante o CAC), aguarda o término do CAC silencioso de ~65 s (`ShowDfsRDMode=1` → `RDMode[0]=0`) e dispara o pulso `PhyChannel` **80 MHz → 160 MHz** no mesmo bloco DFS já liberado. Como `DfsSwitchCheck == 0` (`RDMode == 0`) e `5GePA == 0`, o N9 executa **~346 ms (80M) + ~513 ms (160M) de calibração real** na SRAM do MT7915 (calibrando ambos os blocos de 160 MHz em um único primer por boot).
+1. **Primer de calibração `T4` pós-boot por bloco 160 MHz (`cen50` / `cen114`), 100% legal com DFS ativo (`DfsEnable=1, IEEE80211H=1`):**
+   Monta `tmpfs` em `/var/run/misc/misc_ro`, zera temporariamente `0x196/0x197/0x198 = 0x00` (`5GePA=0`, `5GeLNA=0`, `TSSI=0`), sobe `rai0` em `BW=3` **com `IEEE80211H=1` e `DfsEnable=1`** (zero transmissão ilegal durante o CAC), aguarda o término do CAC silencioso de ~65 s (`ShowDfsRDMode=1` → `RDMode[0]=0`) e dispara o pulso `PhyChannel` **80 MHz → 160 MHz** no mesmo bloco DFS já liberado. Como `DfsSwitchCheck == 0` (`RDMode == 0`) e `5GePA == 0`, o N9 executa **~346 ms (80M) + ~513 ms (160M) de calibração real** na SRAM do MT7915. A suíte rastreia o primer **por bloco de 160 MHz** (`/tmp/nx620v_160_t4_primed_cen50` para CH 36–64 e `/tmp/nx620v_160_t4_primed_cen114` para CH 100–128): trocar de bloco dispara automaticamente o primer dedicado no novo bloco (comprovado em bancada: **+74 Mbps** e corte de quase 2× no TX PER ao calibrar diretamente o CH 100 após boot no CH 36).
 2. **EEPROM calibrada em RAM + `DisableCalFree=1` (preservando 100% da potência base 22 dBm para alcance à distância):**
    Restaura a EEPROM original no `tmpfs` (religando `5GePA=0x3f` e `5GeLNA=0x0d` e **mantendo `4×4` `0x190=0x64` e base `0x34B..0x376=0x2c` = 22 dBm intacta**) e aplica apenas **2 bytes**:
    - `0x052 = 0x96` (junto com `DisableCalFree=1` em `/var/Wireless/RT2860AP/mt7915.dbdc.b1.dat`)
@@ -55,6 +55,25 @@ Toda a operação roda em um `tmpfs` de 2 MB montado sobre `/var/run/misc/misc_r
 > **Recomendação de canal (atualizada com bancada LAN 1,35 Gbps):**
 > - **Canal 100 (`5500–5660 MHz`, centro `114`):** entrega o **maior throughput absoluto (`1.330–1.370 Mbps`, `PER 0,38–1,6%`)** em espectro limpo (UNII-2C).
 > - **Canal 48 (`5180–5340 MHz`, centro `50`):** melhor escolha no bloco baixo (**`1.200–1.251 Mbps`, `PER 0,42–1,19%`**), +113 Mbps acima do `CH 36` quando há redes vizinhas no canal primário 36.
+
+---
+
+## Limites físicos comprovados (engenharia reversa de `mt_wifi.ko` + firmware N9)
+
+Para investigar se era possível ultrapassar com segurança (100% em RAM, risco zero de brick) o teto de ~1,35 Gbps em `2S-MCS9` e destravar `2S-MCS10/11` (`2161–2402 Mbps`), foram auditadas duas frentes completas por desmontagem ARM64 de `mt_wifi.ko` + firmware N9 (`MT7915_FirmwareImage_E2`) e bateria controlada A/B/A no CH 100:
+
+1. **Frente 1 — `DIS_BA256` / `BA 256` & `MEC` (`2×/4× A-MSDU`):**
+   - **O TX HE em 160 MHz JÁ opera nativamente em `BA 256`**: `bainfo` confirma `BAWinSize=256`, `LWTBL DW 5` confirma `BA_WIN_SIZE: 14` (`256`) e `mibinfo` sob carga mede **`166–201 MPDUs/AMPDU`** (`~242–290 KB/AMPDU`) mesmo com o bit legado `DIS_BA256: 1` em `LWTBL DW 3`.
+   - Zerar manualmente o bit 6 (`0x40`) de `LWTBL DW 3` (`DIS_BA256=0`) produziu variação dentro do ruído (`1.184,9` vs `1.176,5 Mbps`, `< 0,7%`).
+   - A sintaxe do MEC (`mec_ctrl=3-[0=BA64|1=BA256]-[1..3=AMSDU 2..4]-[Mbps]`) define o limiar de `2× A-MSDU` em `2219 Mbps` para `BA 256` (só aciona em `2S-M11`). Forçar `2× A-MSDU` (`mec_ctrl=3-1-1-400` ou `1500`) dobrou `B/MPDU` (`1460 → 2916`), **mas cortou `MPDUs/AMPDU` pela metade (`179 → 98`, mantendo o mesmo teto de ~260 KB/AMPDU)** e **dobrou o TX PER (`1,5–3,0% → 4,8–6,2%`)**, reduzindo o throughput (`1.185 → 1.114–1.139 Mbps`). Reduzir para `HtBaWinSize=64` (4× A-MSDU, `5824 B/MPDU`) elevou o PER para `13,99%` e caiu para `1.039 Mbps`.
+2. **Frente 2 — `Pre-Cal / DPD` em RAM & controles runtime da N9:**
+   - **Pre-Cal desabilitado na compilação de `mt_wifi.ko`**: a desmontagem de `mt_op_dpd_prek` e `mt_op_group_prek` prova que ambos são *stubs* fixos que imprimem `"PRE_CAL not enable!"` e retornam erro `1` (sem *hooks* de geração ou upload de tabela Pre-Cal DPD no driver do kernel). Já `ReCal` (`MtCmdDoCalibration`) força o chip para modo `RfTest`, derrubando o AP.
+   - **Comandos runtime da N9 (`ThermalDbgCmd` `EXT_CMD 0x79`, `ThermoCompCtrl`, `BFBackoffCtrl`)**:
+     - Alternar **`H-rate DPD OFF` (`3:0`) vs `ON` (`3:1`)** não alterou o PER de `M10/M11` (`32,9%` vs `32,0%` em `M10`, `68,8%` vs `69,7%` em `M11`), comprovando empiricamente que sem dados de Pre-Cal DPD na EEPROM (`0x0e00..0x8000` zerados de fábrica) não há tabela DPD 160 MHz ativa na N9.
+     - **`Thermal Re-Cal` (`1:2`)** piorou severamente `M10/M11` (`32% → 67,2%` PER em `M10`, `69% → 85,7%` em `M11`), e `Dynamic G0` (`2:2`), `NTLT` (`4:1`), `ThermoCompCtrl=1` e `BFBackoffCtrl=1` ficaram neutros em `M10/M11`.
+     - Manter **`5GePA=0 + 5GeLNA=1`** (`0x196=0x00, 0x198=0x0d`) derrubou o RSSI em `-30 dB` (`-23 → -55 dBm`, `4,3 Mbps`), provando que `0x196=0x00` desliga o amplificador externo (útil somente durante o primer `T4`).
+     - Tanto reduzir **`TxPower` até `10%`** quanto aplicar **backoff por MCS em EEPROM/SKU até `11 dBm`** mantiveram exatamente o mesmo piso de `M10` (`~30–33%` PER) e `M11` (`~68–71%` PER), descartando compressão de PA ou saturação de RX; o cooler em `TURBO` (`/lib/fan_speed set 3`, `-6 °C` sob carga) trouxe ganho térmico leve (`-2,5 pp` em `M10`, `UL 260 → 316 Mbps`).
+   - **Ganho real encontrado e integrado**: executar o **primer `T4` por bloco de 160 MHz** (`cen50` vs `cen114`) rendeu **+74 Mbps** (`1.127,7 → 1.201,9 Mbps`), reduziu o TX PER de `4,51% → 2,62%` e reduziu `M10 PER` de `35,1% → 29,9%`.
 
 ---
 

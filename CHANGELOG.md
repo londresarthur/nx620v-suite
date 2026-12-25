@@ -4,6 +4,24 @@ Registro de todas as alterações relevantes do projeto **nx620v-suite**, organi
 
 ---
 
+## 2026-12-25 — Primer `T4` por bloco 160 MHz (`cen50` / `cen114`), correções BusyBox `sleep` e auditoria profunda de `BA 256` / `A-MSDU` / `Pre-Cal DPD`
+
+### Melhorado — Calibração 160 MHz & Diagnóstico (`web/backend/wifi_service.py`, `cli/nx620v_suite.py`)
+- **Primer `T4` rastreado por bloco de 160 MHz (`/tmp/nx620v_160_t4_primed_cen50` e `_cen114`)**:
+  - Antes, um único arquivo booleano (`/tmp/nx620v_160_t4_primed`) fazia com que trocar entre o bloco baixo (`CH 36–64`, `cen=50`) e o bloco alto (`CH 100–128`, `cen=114`) pulasse o primer `T4` do novo bloco (tanto no caminho rápido de `apply_160mhz_live` quanto no script em shell).
+  - Bateria controlada no CH 100 comprovou que executar o primer `T4` dedicado no bloco alvo eleva a mediana `AUTO` em **+74 Mbps** (`1.127,7 → 1.201,9 Mbps`), reduz o `TX PER` de `4,51% → 2,62%` e baixa o PER de `MCS10` (`35,1% → 29,9%`).
+  - `read_base2_status()`, `parse_base2_status()`, `apply_160mhz_live()`, `cmd_wifi_160` (`--status`/`--revert`) e o coletor de diagnóstico (`collect_wifi_diagnostic` + `auto_hints` no backend e CLI) agora rastreiam `t4_primed_blocks` (`[50]`, `[114]` ou `[50, 114]`) e disparam o primer legal pós-CAC automaticamente ao trocar de bloco.
+- **Correção de `sleep` fracionário no BusyBox do NX620v**:
+  - O `sleep` do BusyBox no NX620v aceita apenas inteiros (chamadas `sleep 0.25` / `sleep 0.3` retornavam imediatamente com erro). Substituídas por `sleep 1` em `wait_dfs_cac_done()` e nos despachos de script 160 MHz, e por `(usleep <us> 2>/dev/null || sleep 1)` em `_dmesg_after_mark()` (backend e CLI).
+- **Alinhamento de `cooldown_remaining` do `Guard 160M`**: corrigido o valor reportado em `get_guard_status()` de `130 s` para `210 s`, correspondendo exatamente ao cooldown aplicado por `check_and_enforce_160mhz()`.
+
+### Documentado — Engenharia Reversa de `mt_wifi.ko` + Firmware N9 (`docs/how-to/wifi-160mhz-mt7915.md`)
+- Documentados os limites físicos comprovados nas duas frentes investigadas (100% em RAM, zero risco de brick):
+  - **`DIS_BA256` / `BA 256` / `MEC A-MSDU`**: confirmado que o TX HE 160 MHz já opera nativamente em `BA 256` (`166–201 MPDUs/AMPDU`, `~260 KB/AMPDU`) apesar de `DIS_BA256=1` em `LWTBL DW 3`; zerar o bit gera variação `< 0,7%`, e forçar `2×/4× A-MSDU` (`mec_ctrl=3-1-1-*` ou `HtBaWinSize=64`) dobra/quadruplica o PER (`1,5% → 5–14%`) sem aumentar o tamanho total do A-MPDU.
+  - **`Pre-Cal / DPD` & controles runtime da N9**: confirmado via desmontagem ARM64 que `mt_op_dpd_prek`/`mt_op_group_prek` foram compilados com `PRE_CAL` desabilitado (`"PRE_CAL not enable!"`), `ReCal` entra em `RfTest`, `ThermalDbgCmd=3:0` vs `3:1` (H-rate DPD) tem efeito nulo em `M10/M11` (`32%` PER), `1:2` (Thermal Re-Cal) degrada `M10` para `67%` PER, `5GePA=0` reduz RSSI em `-30 dB` e `TxPower=10%` mantém o mesmo piso de `M10/M11` (descartando compressão de PA ou saturação de RX).
+
+---
+
 ## 2026-12-25 — Speedtest LAN integrado (`PC ↔ NX620v` em RAM via `nx_speedd`) na aba Wi-Fi 6, Diagnóstico `.json` e CLI
 
 ### Adicionado — Servidor embarcado `nx_speedd` (`tools/nx_speedd/nx_speedd.c`, `web/backend/bin/nx_speedd`)
