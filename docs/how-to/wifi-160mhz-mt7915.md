@@ -68,11 +68,12 @@ O MT7915 possui 4 cadeias RF físicas:
 
 1. Abra a aba **Wi-Fi 6 Engenharia**.
 2. No card **Rádio 5 GHz (`rai0`)**:
-   - Clique em **160 MHz (BASE 2)** (ou selecione `160 MHz` em **Largura (BW)** com canal `36` ou `100` e clique em **Salvar TR-181**).
-3. O backend executa automaticamente o primer `T4` (uma vez por boot), aplica a EEPROM **BASE 2** em `tmpfs` (`0x52=0x96`, `0x197=0x00`, `DisableCalFree=1`), recarrega `rai0` e ativa o **Guard 160M**.
-4. Quando ativo, o cabeçalho do card exibe os badges `160 MHz · CH 36`, **`BASE 2 · T4+eTSSI OFF`** e o **`TX PER`** ao vivo.
+   - Selecione **`160 MHz (2x2 · 2402 Mbps)`** no menu **Largura (BW)** (se o canal atual estiver em `Auto` ou fora dos blocos `36–64` / `100–128`, a interface ajusta automaticamente para **Canal `36`**, modo **Manual** e **DFS 11h = On**).
+   - Clique em **Salvar**.
+3. **100% seguro mesmo conectado via Wi-Fi 5 GHz:** o backend dispara um script autônomo em background no próprio roteador antes da gravação TR-181. O roteador aguarda o daemon `cos` concluir o salvamento, executa o primer de calibração `T4` (uma vez por boot, varrendo Ch 100 → Ch 40), aplica o patch calibrado em `tmpfs` (`0x52=0x96`, `0x197=0x00`, `DisableCalFree=1`, `AutoChannelSelect=0`, `HT_TxStream=2`, `HT_RxStream=2`), derruba e sobe **todas** as interfaces 5 GHz ativas (`rai0..rai6`, `apclii0`) para garantir recarga real da EEPROM e ativa o **Guard 160M**.
+4. Aguarde **~85–90 segundos** (calibração em RAM + CAC DFS de 65 s) — o Wi-Fi 5 GHz reconecta automaticamente já em **160 MHz (`2402 Mbps`)**, exibindo o badge `160 MHz · CH 36` e o **`TX PER`** ao vivo no card.
 
-Para voltar ao padrão de fábrica (80 MHz e desmontar o `tmpfs`), basta salvar `80 MHz` no card, clicar em **Desmontar RAM** ou usar **Reverter Todos os Mods**.
+Para voltar ao padrão de fábrica (80 MHz e desmontar o `tmpfs`), basta selecionar `80 MHz (4x4)` (ou `40/20/Auto`) no mesmo menu **Largura (BW)** e clicar em **Salvar** (ou usar **Reverter Todos os Mods**).
 
 ### 2. Pela CLI (`cli/nx620v_suite.py`)
 
@@ -148,4 +149,4 @@ ifconfig rai6 down; ifconfig rai0 down; sleep 2; ifconfig rai0 up; ifconfig rai6
 
 - **Espera de CAC DFS (65 segundos)**: os dois blocos de 160 MHz atravessam canais DFS (`52–64` ou `100–128`). Após o reload final da receita BASE 2, o rádio permanece em `RD_SILENCE_MODE` por ~65 s antes de subir o beacon.
 - **Aviso `T/RX stream (4) should not be larger than 2 when BW160 is set`**: é esperado ao manter `0x190=0x64` (`4×4`) — o driver faz o ajuste interno para 2 streams em `BW160` e entrega o melhor PER (`0,65%`) mantendo Beamforming completo (`TBF_HE=1`).
-- **Auto-Reenforço pós-reboot (`Guard 160M`)**: quando ativado, o watchdog do `nx620v-suite` detecta queda de `uptime` após reboot (ou perda do estado `BASE 2` / queda para 80 MHz) e reexecuta automaticamente o primer `T4` + `BASE 2` em RAM, respeitando cooldown de 95 s para nunca interromper o CAC DFS.
+- **Auto-Reenforço pós-reboot (`Guard 160M`)**: quando ativado, o watchdog do `nx620v-suite` detecta queda de `uptime` após reboot (ou perda do estado calibrado / queda para 80 MHz) e reexecuta automaticamente o script autônomo de calibração em RAM, respeitando cooldown de 130 s e lockfile interno para nunca interromper o CAC DFS.

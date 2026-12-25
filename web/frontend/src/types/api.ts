@@ -118,6 +118,9 @@ export interface FanStatus {
 
 export interface Wifi160Base2Status {
   active?: boolean;
+  applying?: boolean;
+  state?: string;
+  detail?: string;
   tmpfs_mounted?: boolean;
   t4_primed?: boolean;
   e2p_52?: string;

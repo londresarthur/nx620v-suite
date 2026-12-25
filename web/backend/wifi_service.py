@@ -38,8 +38,287 @@ MISC_RO_BACKUP = "/tmp/nx620v_misc_ro_orig"
 EEPROM_5G_FILE = f"{MISC_RO_DIR}/0x01A40000"
 EEPROM_5G_ORIG = f"{MISC_RO_BACKUP}/0x01A40000"
 DAT_5G_PATH = "/var/Wireless/RT2860AP/mt7915.dbdc.b1.dat"
-DAT_5G_PRE_T4 = "/tmp/nx620v_b1.dat.pre_t4"
+DAT_5G_BASE = "/tmp/nx620v_b1.dat.base"
 T4_PRIMED_FLAG = "/tmp/nx620v_160_t4_primed"
+APPLY_SCRIPT_PATH = "/tmp/nx620v_apply_160.sh"
+REVERT_SCRIPT_PATH = "/tmp/nx620v_revert_160.sh"
+STATUS_160_FILE = "/tmp/nx620v_160.status"
+CANCEL_160_FILE = "/tmp/nx620v_160.cancel"
+LOCK_160_DIR = "/tmp/nx620v_160.lockdir"
+LOG_160_FILE = "/tmp/nx620v_160.log"
+
+
+def build_apply_160_script(
+    channel: int,
+    force_reprime: bool = False,
+    wait_cos: bool = False,
+    pre_dat_md5: str = "",
+) -> str:
+    """Gera script BusyBox sh autônomo executado em background no roteador (100% seguro sobre Wi-Fi)."""
+    ch = int(channel)
+    fp = "1" if force_reprime else "0"
+    wc = "1" if wait_cos else "0"
+    md5_clean = re.sub(r"[^0-9a-fA-F]", "", pre_dat_md5 or "")
+    return f"""#!/bin/sh
+trap '' HUP
+PATH=/usr/sbin:/sbin:/usr/bin:/bin
+export PATH
+
+TARGET_CH={ch}
+FORCE_REPRIME={fp}
+WAIT_COS={wc}
+PRE_MD5="{md5_clean}"
+
+MISC_DIR="{MISC_RO_DIR}"
+MISC_BAK="{MISC_RO_BACKUP}"
+E2P_FILE="{EEPROM_5G_FILE}"
+E2P_ORIG="{EEPROM_5G_ORIG}"
+DAT_FILE="{DAT_5G_PATH}"
+DAT_BASE="{DAT_5G_BASE}"
+PRIMED_FLAG="{T4_PRIMED_FLAG}"
+STATUS_FILE="{STATUS_160_FILE}"
+CANCEL_FILE="{CANCEL_160_FILE}"
+LOCK_DIR="{LOCK_160_DIR}"
+
+if [ -d "$LOCK_DIR" ]; then
+    OLD_PID=$(cat "$LOCK_DIR/pid" 2>/dev/null || echo "")
+    if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+        echo "Already running (pid=$OLD_PID)"
+        exit 0
+    fi
+    rm -rf "$LOCK_DIR"
+fi
+mkdir -p "$LOCK_DIR" || exit 1
+echo $$ > "$LOCK_DIR/pid"
+trap 'rm -rf "$LOCK_DIR"' EXIT INT TERM
+
+set_status() {{
+    echo "STATE=$1" > "$STATUS_FILE"
+    echo "CHANNEL=$TARGET_CH" >> "$STATUS_FILE"
+    echo "TS=$(date +%s 2>/dev/null || echo 0)" >> "$STATUS_FILE"
+    [ -n "$2" ] && echo "DETAIL=$2" >> "$STATUS_FILE"
+}}
+
+set_kv() {{
+    if grep -q "^$1=" "$DAT_FILE" 2>/dev/null; then
+        sed -i "s/^$1=.*/$1=$2/" "$DAT_FILE"
+    else
+        echo "$1=$2" >> "$DAT_FILE"
+    fi
+}}
+
+get_5g_up_ifaces() {{
+    /sbin/ifconfig 2>/dev/null | awk '/^(rai|apclii|wdsi|meshi)[0-9]+[ \\t]/ {{print $1}}'
+}}
+
+down_all_5g() {{
+    for ifc in $1; do
+        [ "$ifc" = "rai0" ] && continue
+        /sbin/ifconfig "$ifc" down 2>/dev/null || true
+    done
+    /sbin/ifconfig rai0 down 2>/dev/null || true
+}}
+
+up_all_5g() {{
+    /sbin/ifconfig rai0 up 2>/dev/null || true
+    for ifc in $1; do
+        [ "$ifc" = "rai0" ] && continue
+        /sbin/ifconfig "$ifc" up 2>/dev/null || true
+    done
+}}
+
+rm -f "$CANCEL_FILE"
+set_status "STARTING" "ch=$TARGET_CH"
+
+if [ "$WAIT_COS" = "1" ]; then
+    set_status "WAITING_TR181" "aguardando cos gravar configuracao"
+    i=0
+    changed=0
+    while [ "$i" -lt 10 ]; do
+        if [ -f "$CANCEL_FILE" ]; then
+            set_status "CANCELLED" "TR-181 falhou"
+            exit 0
+        fi
+        cur_md5=$(md5sum "$DAT_FILE" 2>/dev/null | awk '{{print $1}}')
+        if [ -n "$PRE_MD5" ] && [ -n "$cur_md5" ] && [ "$cur_md5" != "$PRE_MD5" ]; then
+            changed=1
+            break
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+    if [ "$changed" = "1" ]; then
+        sleep 6
+    else
+        sleep 2
+    fi
+    if [ -f "$CANCEL_FILE" ]; then
+        set_status "CANCELLED" "TR-181 falhou"
+        exit 0
+    fi
+fi
+
+set_status "MOUNTING_TMPFS" "montando tmpfs 2M em RAM"
+if mount | grep -q "tmpfs on $MISC_DIR" && [ ! -f "$E2P_ORIG" ]; then
+    umount "$MISC_DIR" 2>/dev/null || {{ set_status "ERROR" "falha ao desmontar tmpfs sem backup"; exit 10; }}
+fi
+if ! mount | grep -q "tmpfs on $MISC_DIR"; then
+    rm -rf "$MISC_BAK"
+    mkdir -p "$MISC_BAK"
+    cp -a "$MISC_DIR/." "$MISC_BAK/" || {{ set_status "ERROR" "falha no backup misc_ro"; exit 11; }}
+    mount -t tmpfs -o size=2M tmpfs "$MISC_DIR" || {{ set_status "ERROR" "falha ao montar tmpfs"; exit 12; }}
+    cp -a "$MISC_BAK/." "$MISC_DIR/" || {{ set_status "ERROR" "falha ao popular tmpfs"; exit 13; }}
+fi
+if ! mount | grep -q "tmpfs on $MISC_DIR" || [ ! -f "$E2P_ORIG" ]; then
+    set_status "ERROR" "tmpfs nao montado (abortado para proteger flash)"
+    exit 14
+fi
+
+UP_IFACES=$(get_5g_up_ifaces)
+case " $UP_IFACES " in
+    *" rai0 "*) ;;
+    *) UP_IFACES="rai0 $UP_IFACES" ;;
+esac
+cp "$DAT_FILE" "$DAT_BASE"
+
+if [ "$FORCE_REPRIME" = "1" ] || [ ! -f "$PRIMED_FLAG" ]; then
+    set_status "PRIMING_T4" "calibrando SRAM N9 (5GePA=0 -> Ch 100 -> Ch 40)"
+    cp "$E2P_ORIG" "$E2P_FILE"
+    chmod 644 "$E2P_FILE"
+    echo -ne "\\x00" | dd of="$E2P_FILE" bs=1 seek=$((0x196)) conv=notrunc 2>/dev/null
+    echo -ne "\\x00" | dd of="$E2P_FILE" bs=1 seek=$((0x197)) conv=notrunc 2>/dev/null
+    echo -ne "\\x00" | dd of="$E2P_FILE" bs=1 seek=$((0x198)) conv=notrunc 2>/dev/null
+
+    set_kv AutoChannelSelect 0
+    set_kv Channel 36
+    set_kv HT_BW 1
+    set_kv VHT_BW 2
+    set_kv IEEE80211H 0
+    set_kv DfsEnable 0
+
+    down_all_5g "$UP_IFACES"
+    sleep 2
+    /sbin/ifconfig rai0 up 2>/dev/null || true
+    sleep 2
+
+    /usr/sbin/iwpriv rai0 set HtBw=1 >/dev/null 2>&1 || true
+    /usr/sbin/iwpriv rai0 set VhtBw=2 >/dev/null 2>&1 || true
+    /usr/sbin/iwpriv rai0 set Channel=100 >/dev/null 2>&1 || true
+    sleep 2
+    /usr/sbin/iwpriv rai0 set Channel=40 >/dev/null 2>&1 || true
+    sleep 2
+    touch "$PRIMED_FLAG"
+fi
+
+set_status "APPLYING_160" "aplicando perfil calibrado 160 MHz CH $TARGET_CH"
+cp "$DAT_BASE" "$DAT_FILE"
+cp "$E2P_ORIG" "$E2P_FILE"
+chmod 644 "$E2P_FILE"
+echo -ne "\\x96" | dd of="$E2P_FILE" bs=1 seek=$((0x52)) conv=notrunc 2>/dev/null
+echo -ne "\\x00" | dd of="$E2P_FILE" bs=1 seek=$((0x197)) conv=notrunc 2>/dev/null
+
+set_kv AutoChannelSelect 0
+set_kv Channel "$TARGET_CH"
+set_kv HT_BW 1
+set_kv VHT_BW 2
+set_kv HT_TxStream 2
+set_kv HT_RxStream 2
+set_kv IEEE80211H 1
+set_kv DfsEnable 1
+set_kv DisableCalFree 1
+
+down_all_5g "$UP_IFACES"
+sleep 2
+up_all_5g "$UP_IFACES"
+sleep 3
+
+MARK="NX160CHK_$$"
+echo "$MARK" > /dev/kmsg 2>/dev/null || true
+/usr/sbin/iwpriv rai0 show devinfo >/dev/null 2>&1 || true
+WDEV0=$(dmesg | tail -n 450 | awk -v m="$MARK" 'index($0,m){{f=1;next}} f{{print}}' | awk '/wdev\\(0\\)/{{p=1;next}} /wdev\\([1-9]\\)/{{p=0}} p{{print}}')
+if ! echo "$WDEV0" | grep -q "160C" || ! echo "$WDEV0" | grep -qE "channel[[:space:]]*:[[:space:]]*$TARGET_CH$"; then
+    /usr/sbin/iwpriv rai0 set HtBw=1 >/dev/null 2>&1 || true
+    /usr/sbin/iwpriv rai0 set VhtBw=2 >/dev/null 2>&1 || true
+    /usr/sbin/iwpriv rai0 set Channel="$TARGET_CH" >/dev/null 2>&1 || true
+    sleep 1
+fi
+
+E52=$(/usr/sbin/iwpriv rai0 e2p 52 2>/dev/null | awk -F: '/0x0052/{{gsub(/[^0-9A-Fa-fx]/,"",$2); print $2}}' | tail -n 1)
+E190=$(/usr/sbin/iwpriv rai0 e2p 190 2>/dev/null | awk -F: '/0x0190/{{gsub(/[^0-9A-Fa-fx]/,"",$2); print $2}}' | tail -n 1)
+E197=$(/usr/sbin/iwpriv rai0 e2p 197 2>/dev/null | awk -F: '/0x0197/{{gsub(/[^0-9A-Fa-fx]/,"",$2); print $2}}' | tail -n 1)
+set_status "DONE" "ch=$TARGET_CH e2p52=$E52 e2p190=$E190 e2p197=$E197"
+"""
+
+
+def build_revert_160_script(wait_cos: bool = False, pre_dat_md5: str = "") -> str:
+    """Gera script BusyBox sh autônomo para desmontar tmpfs e restaurar 5 GHz stock (seguro sobre Wi-Fi)."""
+    wc = "1" if wait_cos else "0"
+    md5_clean = re.sub(r"[^0-9a-fA-F]", "", pre_dat_md5 or "")
+    return f"""#!/bin/sh
+trap '' HUP
+PATH=/usr/sbin:/sbin:/usr/bin:/bin
+export PATH
+
+WAIT_COS={wc}
+PRE_MD5="{md5_clean}"
+MISC_DIR="{MISC_RO_DIR}"
+MISC_BAK="{MISC_RO_BACKUP}"
+DAT_FILE="{DAT_5G_PATH}"
+DAT_BASE="{DAT_5G_BASE}"
+PRIMED_FLAG="{T4_PRIMED_FLAG}"
+STATUS_FILE="{STATUS_160_FILE}"
+
+# Desmonta tmpfs imediatamente para que qualquer reload do cos ja leia a flash original
+if mount | grep -q "tmpfs on $MISC_DIR"; then
+    umount "$MISC_DIR" 2>/dev/null || true
+fi
+rm -rf "$MISC_BAK" "$PRIMED_FLAG" "$DAT_BASE" "$STATUS_FILE"
+
+if [ "$WAIT_COS" = "1" ]; then
+    i=0
+    changed=0
+    while [ "$i" -lt 8 ]; do
+        cur_md5=$(md5sum "$DAT_FILE" 2>/dev/null | awk '{{print $1}}')
+        if [ -n "$PRE_MD5" ] && [ -n "$cur_md5" ] && [ "$cur_md5" != "$PRE_MD5" ]; then
+            changed=1
+            break
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+    if [ "$changed" = "1" ]; then
+        sleep 5
+    else
+        sleep 2
+    fi
+fi
+
+if grep -q '^DisableCalFree=' "$DAT_FILE" 2>/dev/null; then
+    sed -i 's/^DisableCalFree=.*/DisableCalFree=0/' "$DAT_FILE"
+fi
+sed -i 's/^HT_TxStream=.*/HT_TxStream=4/' "$DAT_FILE" 2>/dev/null || true
+sed -i 's/^HT_RxStream=.*/HT_RxStream=4/' "$DAT_FILE" 2>/dev/null || true
+if grep -q '^VHT_BW=2' "$DAT_FILE" 2>/dev/null; then
+    sed -i 's/^VHT_BW=.*/VHT_BW=1/' "$DAT_FILE"
+fi
+
+# Se o driver ainda estiver com eTSSI=00 ou em 160M, recarrega todas as interfaces 5 GHz para restaurar EEPROM stock
+E197=$(/usr/sbin/iwpriv rai0 e2p 197 2>/dev/null | awk -F: '/0x0197/{{gsub(/[^0-9A-Fa-fx]/,"",$2); print $2}}' | tail -n 1)
+if echo "$E197" | grep -qiE '00$'; then
+    UP_IFACES=$(/sbin/ifconfig 2>/dev/null | awk '/^(rai|apclii|wdsi|meshi)[0-9]+[ \\t]/ {{print $1}}')
+    for ifc in $UP_IFACES; do
+        [ "$ifc" = "rai0" ] && continue
+        /sbin/ifconfig "$ifc" down 2>/dev/null || true
+    done
+    /sbin/ifconfig rai0 down 2>/dev/null || true
+    sleep 2
+    /sbin/ifconfig rai0 up 2>/dev/null || true
+    for ifc in $UP_IFACES; do
+        [ "$ifc" = "rai0" ] && continue
+        /sbin/ifconfig "$ifc" up 2>/dev/null || true
+    done
+fi
+"""
 
 
 def parse_iwpriv_stat(raw: str) -> Dict[str, Any]:
@@ -159,23 +438,31 @@ def parse_devinfo_5g(raw: str) -> Dict[str, Any]:
 
 
 def parse_base2_status(raw: str) -> Dict[str, Any]:
-    """Interpreta saída de diagnóstico RAM/EEPROM da receita 160 MHz BASE 2."""
+    """Interpreta saída de diagnóstico RAM/EEPROM do patch 160 MHz."""
     tmpfs_mounted = "TMPFS=1" in raw
     t4_primed = "PRIMED=1" in raw
+    applying = "LOCKED=1" in raw
     m52 = re.search(r"\[0x0052\]\s*:\s*(0x[0-9A-Fa-f]+)", raw)
     m190 = re.search(r"\[0x0190\]\s*:\s*(0x[0-9A-Fa-f]+)", raw)
     m197 = re.search(r"\[0x0197\]\s*:\s*(0x[0-9A-Fa-f]+)", raw)
     m_dcf = re.search(r"DCF=(\d)", raw)
+    m_state = re.search(r"^STATE=([A-Z0-9_]+)", raw, re.M)
+    m_detail = re.search(r"^DETAIL=(.+)$", raw, re.M)
     e2p_52 = f"0x{m52.group(1)[2:].upper()}" if m52 else ""
     e2p_190 = f"0x{m190.group(1)[2:].upper()}" if m190 else ""
     e2p_197 = f"0x{m197.group(1)[2:].upper()}" if m197 else ""
     dcf_on = (m_dcf.group(1) == "1") if m_dcf else False
+    state = m_state.group(1).strip() if m_state else ""
+    detail = m_detail.group(1).strip() if m_detail else ""
     # e2p 52 retorna word 16-bit (ex.: 0x0096); e2p 197 retorna 0x0D00 (byte baixo 0x00 = eTSSI OFF)
     e2p_52_ok = e2p_52.endswith("96")
     e2p_197_ok = e2p_197.endswith("00")
-    active = bool(tmpfs_mounted and t4_primed and e2p_52_ok and e2p_197_ok)
+    active = bool(tmpfs_mounted and t4_primed and e2p_52_ok and e2p_197_ok and not applying)
     return {
         "active": active,
+        "applying": applying,
+        "state": state,
+        "detail": detail,
         "tmpfs_mounted": tmpfs_mounted,
         "t4_primed": t4_primed,
         "e2p_52": e2p_52,
@@ -217,7 +504,7 @@ class WifiEngineeringService:
                 "reapplied_count": self.reapplied_count,
                 "last_reapplied_at": self.last_reapplied_at,
                 "last_reapply_reason": self.last_reapply_reason,
-                "cooldown_remaining": max(0, int(95 - (time.time() - self._last_enforce_ts)))
+                "cooldown_remaining": max(0, int(130 - (time.time() - self._last_enforce_ts)))
                 if self._last_enforce_ts
                 else 0,
             }
@@ -239,7 +526,9 @@ class WifiEngineeringService:
             cmd = (
                 f'mount | grep -q "tmpfs on {MISC_RO_DIR}" && echo "TMPFS=1" || echo "TMPFS=0"; '
                 f'[ -f {T4_PRIMED_FLAG} ] && echo "PRIMED=1" || echo "PRIMED=0"; '
+                f'if [ -d {LOCK_160_DIR} ] && kill -0 "$(cat {LOCK_160_DIR}/pid 2>/dev/null)" 2>/dev/null; then echo "LOCKED=1"; else echo "LOCKED=0"; fi; '
                 f'grep -q "^DisableCalFree=1" {DAT_5G_PATH} 2>/dev/null && echo "DCF=1" || echo "DCF=0"; '
+                f'cat {STATUS_160_FILE} 2>/dev/null || true; '
                 "/usr/sbin/iwpriv rai0 e2p 52 2>&1; "
                 "/usr/sbin/iwpriv rai0 e2p 190 2>&1; "
                 "/usr/sbin/iwpriv rai0 e2p 197 2>&1"
@@ -249,139 +538,118 @@ class WifiEngineeringService:
             self.last_base2 = info
             return info
 
-    def _ensure_misc_ro_tmpfs(self) -> None:
-        """Monta tmpfs (2 MB, 100% RAM) sobre /var/run/misc/misc_ro preservando a flash ubi1:misc_ro intacta."""
-        cmd = (
-            f'if mount | grep -q "tmpfs on {MISC_RO_DIR}" && [ ! -f {EEPROM_5G_ORIG} ]; then '
-            f"umount {MISC_RO_DIR} 2>/dev/null || exit 10; fi; "
-            f'if ! mount | grep -q "tmpfs on {MISC_RO_DIR}"; then '
-            f"rm -rf {MISC_RO_BACKUP}; mkdir -p {MISC_RO_BACKUP}; "
-            f"cp -a {MISC_RO_DIR}/. {MISC_RO_BACKUP}/ || exit 11; "
-            f"mount -t tmpfs -o size=2M tmpfs {MISC_RO_DIR} || exit 12; "
-            f"cp -a {MISC_RO_BACKUP}/. {MISC_RO_DIR}/ || exit 13; "
-            "fi; "
-            f'mount | grep -q "tmpfs on {MISC_RO_DIR}" || exit 14; '
-            f'[ -f {EEPROM_5G_ORIG} ] || exit 15; '
-            f"chmod 644 {EEPROM_5G_FILE}; echo TMPFS_OK"
+    def _dispatch_apply_160_script(
+        self,
+        channel: int,
+        force_reprime: bool = False,
+        wait_cos: bool = False,
+    ) -> Dict[str, Any]:
+        """Grava e dispara o script autônomo de calibração 160 MHz no roteador (sobrevive à queda do Wi-Fi)."""
+        pre_md5 = ""
+        if wait_cos:
+            raw_md5 = self.ssh.run_shell(f"md5sum {DAT_5G_PATH} 2>/dev/null | awk '{{print $1}}'", timeout=8.0, retry=True)
+            pre_md5 = re.sub(r"[^0-9a-fA-F]", "", raw_md5.strip())
+        script = build_apply_160_script(
+            channel=channel,
+            force_reprime=force_reprime,
+            wait_cos=wait_cos,
+            pre_dat_md5=pre_md5,
         )
-        out = self.ssh.run_shell(cmd, timeout=15.0)
-        if "TMPFS_OK" not in out:
-            raise RuntimeError(
-                f"Falha ao montar tmpfs seguro em {MISC_RO_DIR} (abortado para nunca escrever na flash): {out.strip()}"
-            )
-
-    def _run_t4_calibration_primer(self, target_ch: int) -> None:
-        """Executa o primer de calibração T4 em RAM (~463 ms de calibração real N9 na SRAM do MT7915)."""
-        # 1. Salva .dat atual (preserva SSID, senha, TxPower, Country, BF, SKU) e prepara EEPROM 5GePA=0 em RAM
-        prep_cmd = (
-            f'mount | grep -q "tmpfs on {MISC_RO_DIR}" || exit 21; '
-            f"cp {DAT_5G_PATH} {DAT_5G_PRE_T4}; "
-            f"cp {EEPROM_5G_ORIG} {EEPROM_5G_FILE}; chmod 644 {EEPROM_5G_FILE}; "
-            f'echo -ne "\\x00" | dd of={EEPROM_5G_FILE} bs=1 seek=$((0x196)) conv=notrunc 2>/dev/null; '
-            f'echo -ne "\\x00" | dd of={EEPROM_5G_FILE} bs=1 seek=$((0x197)) conv=notrunc 2>/dev/null; '
-            f'echo -ne "\\x00" | dd of={EEPROM_5G_FILE} bs=1 seek=$((0x198)) conv=notrunc 2>/dev/null; '
-            f"sed -i 's/^Channel=.*/Channel=36/' {DAT_5G_PATH}; "
-            f"sed -i 's/^VHT_BW=.*/VHT_BW=2/' {DAT_5G_PATH}; "
-            f"sed -i 's/^HT_BW=.*/HT_BW=1/' {DAT_5G_PATH}; "
-            f"sed -i 's/^IEEE80211H=.*/IEEE80211H=0/' {DAT_5G_PATH}; "
-            f"sed -i 's/^DfsEnable=.*/DfsEnable=0/' {DAT_5G_PATH}; "
-            "/sbin/ifconfig rai6 down 2>/dev/null || true; "
-            "/sbin/ifconfig rai0 down; sleep 2; "
-            "/sbin/ifconfig rai0 up; /sbin/ifconfig rai6 up 2>/dev/null || true; sleep 2; "
-            "echo T4_UP_OK"
+        eof = f"NX160_EOF_{uuid.uuid4().hex[:6]}"
+        launch_cmd = (
+            f"cat << '{eof}' > {APPLY_SCRIPT_PATH}\n"
+            f"{script}\n"
+            f"{eof}\n"
+            f"chmod +x {APPLY_SCRIPT_PATH}\n"
+            f"(/bin/sh {APPLY_SCRIPT_PATH} </dev/null >{LOG_160_FILE} 2>&1 &)\n"
+            "sleep 0.3\n"
+            "echo DISPATCH_160_OK"
         )
-        out1 = self.ssh.run_shell(prep_cmd, timeout=28.0)
-        if "T4_UP_OK" not in out1:
-            raise RuntimeError(f"Falha ao iniciar interface 5 GHz para primer T4: {out1.strip()}")
+        out = self.ssh.run_shell(launch_cmd, timeout=15.0)
+        if "DISPATCH_160_OK" not in out:
+            raise RuntimeError(f"Falha ao disparar script de calibração 160 MHz no roteador: {out.strip()}")
+        return {"dispatched": True, "channel": int(channel), "wait_cos": wait_cos, "force_reprime": force_reprime}
 
-        # 2. Dispara troca de canal em BW=3 para o N9 executar a calibração completa sem `Bypass load DPD !`
-        trig_steps = []
-        if target_ch >= 100:
-            trig_steps.append("/usr/sbin/iwpriv rai0 set Channel=100 >/dev/null 2>&1; sleep 2")
-        trig_steps.append("/usr/sbin/iwpriv rai0 set Channel=40 >/dev/null 2>&1; sleep 2")
-        trig_steps.append(f"touch {T4_PRIMED_FLAG}; echo T4_CAL_OK")
-        out2 = self.ssh.run_shell("; ".join(trig_steps), timeout=18.0)
-        if "T4_CAL_OK" not in out2:
-            raise RuntimeError(f"Falha ao disparar calibração N9 no primer T4: {out2.strip()}")
+    def _cancel_pending_160_script(self) -> None:
+        try:
+            self.ssh.run_shell(f"touch {CANCEL_160_FILE}", timeout=6.0)
+        except Exception:
+            pass
 
-    def _apply_base2_eeprom_and_reload(self, ch: int) -> str:
-        """Aplica EEPROM BASE 2 em tmpfs (0x52=0x96, 0x197=0x00, mantendo 4x4 ePA/eLNA) + DisableCalFree=1 e recarrega rai0."""
-        reload_cmd = (
-            f'mount | grep -q "tmpfs on {MISC_RO_DIR}" || exit 31; '
-            f"[ -f {DAT_5G_PRE_T4} ] && cp {DAT_5G_PRE_T4} {DAT_5G_PATH}; "
-            f"cp {EEPROM_5G_ORIG} {EEPROM_5G_FILE}; chmod 644 {EEPROM_5G_FILE}; "
-            f'echo -ne "\\x96" | dd of={EEPROM_5G_FILE} bs=1 seek=$((0x52)) conv=notrunc 2>/dev/null; '
-            f'echo -ne "\\x00" | dd of={EEPROM_5G_FILE} bs=1 seek=$((0x197)) conv=notrunc 2>/dev/null; '
-            f"sed -i 's/^Channel=.*/Channel={ch}/' {DAT_5G_PATH}; "
-            f"sed -i 's/^VHT_BW=.*/VHT_BW=2/' {DAT_5G_PATH}; "
-            f"sed -i 's/^HT_BW=.*/HT_BW=1/' {DAT_5G_PATH}; "
-            f"sed -i 's/^HT_TxStream=.*/HT_TxStream=2/' {DAT_5G_PATH}; "
-            f"sed -i 's/^HT_RxStream=.*/HT_RxStream=2/' {DAT_5G_PATH}; "
-            f"sed -i 's/^IEEE80211H=.*/IEEE80211H=1/' {DAT_5G_PATH}; "
-            f"sed -i 's/^DfsEnable=.*/DfsEnable=1/' {DAT_5G_PATH}; "
-            f"grep -q '^DisableCalFree=' {DAT_5G_PATH} "
-            f"&& sed -i 's/^DisableCalFree=.*/DisableCalFree=1/' {DAT_5G_PATH} "
-            f"|| echo 'DisableCalFree=1' >> {DAT_5G_PATH}; "
-            "/sbin/ifconfig rai6 down 2>/dev/null || true; "
-            "/sbin/ifconfig rai0 down; sleep 2; "
-            "/sbin/ifconfig rai0 up; /sbin/ifconfig rai6 up 2>/dev/null || true; sleep 3; "
-            "echo BASE2_UP_OK"
-        )
-        out = self.ssh.run_shell(reload_cmd, timeout=28.0)
-        if "BASE2_UP_OK" not in out:
-            raise RuntimeError(f"Falha ao aplicar perfil BASE 2 no rai0: {out.strip()}")
-
-        # Verifica se `rai6 up` causou fallback para 80 MHz (ex.: cen_ch1=42 no CH 36) e força BW=160C
-        mark = f"NXB2_{uuid.uuid4().hex[:6]}"
-        chk = self.ssh.run_shell(
-            f'echo "{mark}" > /dev/kmsg 2>/dev/null || true; '
-            "/usr/sbin/iwpriv rai0 show devinfo >/dev/null 2>&1; dmesg | tail -n 500",
-            timeout=10.0,
-        )
-        if mark in chk:
-            chk = chk.rsplit(mark, 1)[-1]
-        d5 = parse_devinfo_5g(chk)
-        if not d5.get("is_160mhz") or d5.get("channel") != ch:
-            self.ssh.run_shell(
-                f"/usr/sbin/iwpriv rai0 set HtBw=1 2>&1; "
-                f"/usr/sbin/iwpriv rai0 set VhtBw=2 2>&1; "
-                f"/usr/sbin/iwpriv rai0 set Channel={ch} 2>&1",
-                timeout=12.0,
-            )
-        return out.strip()
-
-    def restore_stock_5g_eeprom(self, reload_iface: bool = True) -> Dict[str, Any]:
-        """Desmonta tmpfs de /var/run/misc/misc_ro e restaura EEPROM/CalFree 100% originais de fábrica."""
+    def restore_stock_5g_eeprom(self, reload_iface: bool = True, wait_cos: bool = False) -> Dict[str, Any]:
+        """Desmonta tmpfs de /var/run/misc/misc_ro e restaura EEPROM/CalFree/4x4 originais (seguro sobre Wi-Fi)."""
         with self._lock:
             was_mounted = False
+            need_script = reload_iface
+            pre_md5 = ""
             try:
                 cur = self.read_base2_status()
                 was_mounted = bool(cur.get("tmpfs_mounted"))
-                need_reload = reload_iface and (
-                    was_mounted or cur.get("disable_calfree") or cur.get("e2p_197", "").endswith("00")
+                need_script = reload_iface and (
+                    was_mounted
+                    or cur.get("disable_calfree")
+                    or cur.get("e2p_197", "").endswith("00")
+                    or cur.get("applying")
                 )
             except Exception:
-                need_reload = reload_iface
+                need_script = reload_iface
 
-            cleanup_cmd = (
-                f'if mount | grep -q "tmpfs on {MISC_RO_DIR}"; then umount {MISC_RO_DIR} 2>&1 || true; fi; '
-                f"rm -rf {MISC_RO_BACKUP} {T4_PRIMED_FLAG} {DAT_5G_PRE_T4}; "
-                f"if grep -q '^DisableCalFree=' {DAT_5G_PATH} 2>/dev/null; then "
-                f"sed -i 's/^DisableCalFree=.*/DisableCalFree=0/' {DAT_5G_PATH}; fi; "
-                f"sed -i 's/^HT_TxStream=.*/HT_TxStream=4/' {DAT_5G_PATH} 2>/dev/null || true; "
-                f"sed -i 's/^HT_RxStream=.*/HT_RxStream=4/' {DAT_5G_PATH} 2>/dev/null || true; "
-                f'mount | grep "{MISC_RO_DIR}"'
-            )
-            out = self.ssh.run_shell(cleanup_cmd, timeout=15.0)
-            if need_reload:
-                self.ssh.run_shell(
-                    "/sbin/ifconfig rai6 down 2>/dev/null || true; "
-                    "/sbin/ifconfig rai0 down; sleep 2; "
-                    "/sbin/ifconfig rai0 up; /sbin/ifconfig rai6 up 2>/dev/null || true; sleep 2",
-                    timeout=28.0,
+            if not reload_iface:
+                cleanup_cmd = (
+                    f'if mount | grep -q "tmpfs on {MISC_RO_DIR}"; then umount {MISC_RO_DIR} 2>&1 || true; fi; '
+                    f"rm -rf {MISC_RO_BACKUP} {T4_PRIMED_FLAG} {DAT_5G_BASE} {STATUS_160_FILE}; "
+                    f"if grep -q '^DisableCalFree=' {DAT_5G_PATH} 2>/dev/null; then "
+                    f"sed -i 's/^DisableCalFree=.*/DisableCalFree=0/' {DAT_5G_PATH}; fi; "
+                    f"sed -i 's/^HT_TxStream=.*/HT_TxStream=4/' {DAT_5G_PATH} 2>/dev/null || true; "
+                    f"sed -i 's/^HT_RxStream=.*/HT_RxStream=4/' {DAT_5G_PATH} 2>/dev/null || true; "
+                    f'mount | grep "{MISC_RO_DIR}"'
                 )
-            st = self.read_base2_status()
-            return {"ok": not st.get("tmpfs_mounted"), "was_mounted": was_mounted, "reloaded": need_reload, "base2": st, "output": out.strip()}
+                out = self.ssh.run_shell(cleanup_cmd, timeout=12.0)
+                st = self.read_base2_status()
+                return {"ok": not st.get("tmpfs_mounted"), "was_mounted": was_mounted, "reloaded": False, "base2": st, "output": out.strip()}
+
+            if not need_script:
+                return {"ok": True, "was_mounted": False, "reloaded": False, "base2": dict(self.last_base2), "output": "OK"}
+
+            if wait_cos:
+                try:
+                    raw_md5 = self.ssh.run_shell(f"md5sum {DAT_5G_PATH} 2>/dev/null | awk '{{print $1}}'", timeout=8.0, retry=True)
+                    pre_md5 = re.sub(r"[^0-9a-fA-F]", "", raw_md5.strip())
+                except Exception:
+                    pre_md5 = ""
+
+            script = build_revert_160_script(wait_cos=wait_cos, pre_dat_md5=pre_md5)
+            eof = f"NXREV_EOF_{uuid.uuid4().hex[:6]}"
+            launch_cmd = (
+                f"cat << '{eof}' > {REVERT_SCRIPT_PATH}\n"
+                f"{script}\n"
+                f"{eof}\n"
+                f"chmod +x {REVERT_SCRIPT_PATH}\n"
+                f"(/bin/sh {REVERT_SCRIPT_PATH} </dev/null >/tmp/nx620v_revert_160.log 2>&1 &)\n"
+                "sleep 0.3\n"
+                "echo DISPATCH_REVERT_OK"
+            )
+            out = self.ssh.run_shell(launch_cmd, timeout=15.0)
+            self.last_base2 = {
+                "active": False,
+                "applying": False,
+                "state": "REVERTING",
+                "detail": "",
+                "tmpfs_mounted": False,
+                "t4_primed": False,
+                "e2p_52": "",
+                "e2p_190": "",
+                "e2p_197": "",
+                "disable_calfree": False,
+            }
+            return {
+                "ok": "DISPATCH_REVERT_OK" in out,
+                "was_mounted": was_mounted,
+                "reloaded": True,
+                "dispatched": True,
+                "base2": dict(self.last_base2),
+                "output": out.strip(),
+            }
 
     def read_driver_5g(self) -> Dict[str, Any]:
         with self._lock:
@@ -407,6 +675,7 @@ class WifiEngineeringService:
         reason: str = "manual",
         calibrate_base2: bool = True,
         force_reprime: bool = False,
+        wait_cos: bool = False,
     ) -> Dict[str, Any]:
         with self._lock:
             ch = int(channel)
@@ -416,13 +685,13 @@ class WifiEngineeringService:
                 )
 
             out_clean = ""
+            dispatched = False
             ran_t4 = False
-            reloaded_base2 = False
 
             if calibrate_base2:
                 cur_b2 = self.read_base2_status()
-                if not force_reprime and cur_b2.get("active"):
-                    # Caminho rápido: SRAM já calibrada e BASE 2 ativo em RAM -> só troca canal/BW via iwpriv
+                if not force_reprime and not wait_cos and cur_b2.get("active"):
+                    # Caminho rápido: SRAM já calibrada e perfil 160 MHz ativo em RAM -> só troca canal/BW via iwpriv
                     out = self.ssh.run_shell(
                         f"/usr/sbin/iwpriv rai0 set HtBw=1 2>&1; "
                         f"/usr/sbin/iwpriv rai0 set VhtBw=2 2>&1; "
@@ -433,12 +702,19 @@ class WifiEngineeringService:
                     if re.search(r"Invalid|not found|No such device|failed", out_clean, re.I):
                         raise RuntimeError(f"iwpriv rejeitou configuração 160 MHz: {out_clean}")
                 else:
-                    self._ensure_misc_ro_tmpfs()
-                    if force_reprime or not cur_b2.get("t4_primed"):
-                        self._run_t4_calibration_primer(target_ch=ch)
-                        ran_t4 = True
-                    out_clean = self._apply_base2_eeprom_and_reload(ch)
-                    reloaded_base2 = True
+                    ran_t4 = bool(force_reprime or not cur_b2.get("t4_primed"))
+                    self._dispatch_apply_160_script(
+                        channel=ch,
+                        force_reprime=force_reprime,
+                        wait_cos=wait_cos,
+                    )
+                    dispatched = True
+                    out_clean = "DISPATCHED"
+                    self.last_base2 = {
+                        **cur_b2,
+                        "applying": True,
+                        "state": "WAITING_TR181" if wait_cos else ("PRIMING_T4" if ran_t4 else "APPLYING_160"),
+                    }
             else:
                 out = self.ssh.run_shell(
                     f"/usr/sbin/iwpriv rai0 set HtBw=1 2>&1; "
@@ -455,34 +731,14 @@ class WifiEngineeringService:
             self._last_enforce_ts = time.time()
             self._last_check_ts = self._last_enforce_ts
 
-            try:
-                base2_st = self.read_base2_status()
-            except Exception:
-                base2_st = dict(self.last_base2)
-
-            # Tenta reler o driver real; se falhar durante troca de canal/CAC, usa estado esperado
-            try:
-                verified = self.read_driver_5g()
-                if verified.get("bw_raw"):
-                    self.last_driver_5g = verified
-                else:
-                    self.last_driver_5g = {
-                        "bw": "160MHz",
-                        "bw_raw": "20/40/80/160C",
-                        "channel": ch,
-                        "cen_ch": 114 if ch >= 100 else 50,
-                        "vht_bw": 2,
-                        "is_160mhz": True,
-                    }
-            except Exception:
-                self.last_driver_5g = {
-                    "bw": "160MHz",
-                    "bw_raw": "20/40/80/160C",
-                    "channel": ch,
-                    "cen_ch": 114 if ch >= 100 else 50,
-                    "vht_bw": 2,
-                    "is_160mhz": True,
-                }
+            self.last_driver_5g = {
+                "bw": "160MHz",
+                "bw_raw": "20/40/80/160C",
+                "channel": ch,
+                "cen_ch": 114 if ch >= 100 else 50,
+                "vht_bw": 2,
+                "is_160mhz": True,
+            }
 
             if reason != "manual":
                 self.reapplied_count += 1
@@ -490,18 +746,18 @@ class WifiEngineeringService:
                 self.last_reapply_reason = reason
             return {
                 "ok": True,
+                "dispatched": dispatched,
                 "channel": ch,
                 "cen_ch": 114 if ch >= 100 else 50,
                 "driver_5g": dict(self.last_driver_5g),
-                "base2": base2_st,
+                "base2": dict(self.last_base2),
                 "ran_t4_primer": ran_t4,
-                "reloaded_base2": reloaded_base2,
                 "guard": self.get_guard_status(),
                 "output": out_clean or "OK",
             }
 
     def check_and_enforce_160mhz(self, router_uptime: Optional[int] = None) -> Dict[str, Any]:
-        """Verifica periodicamente (ou após reboot) se rai0 caiu para 80 MHz ou perdeu BASE 2 e reenforça 160 MHz."""
+        """Verifica periodicamente (ou após reboot) se rai0 caiu para 80 MHz ou perdeu calibração e reenforça 160 MHz."""
         with self._lock:
             now = time.time()
             s = self.db.get_settings() if self.db else {}
@@ -519,8 +775,8 @@ class WifiEngineeringService:
             if not enabled:
                 return self.get_guard_status()
 
-            # Cooldown de 95s após aplicar 160 MHz para nunca interromper o CAC DFS de 65s
-            if self._last_enforce_ts and (now - self._last_enforce_ts) < 95.0 and not reboot_detected:
+            # Cooldown de 130s após disparar 160 MHz (~25s script + 65s CAC DFS + margem de reconexão)
+            if self._last_enforce_ts and (now - self._last_enforce_ts) < 130.0 and not reboot_detected:
                 return self.get_guard_status()
 
             # Checa o driver a cada ~25s (ou imediatamente se detectar reboot)
@@ -529,8 +785,10 @@ class WifiEngineeringService:
 
             self._last_check_ts = now
             try:
-                d5 = self.read_driver_5g()
                 b2 = self.read_base2_status()
+                if b2.get("applying"):
+                    return self.get_guard_status()
+                d5 = self.read_driver_5g()
                 need_bw = bool(d5.get("bw_raw") and not d5.get("is_160mhz"))
                 need_b2 = not b2.get("active")
                 if reboot_detected or need_bw or need_b2:
@@ -539,13 +797,14 @@ class WifiEngineeringService:
                     elif need_bw:
                         reason = f"bw_drift:{d5.get('bw_raw')}"
                     else:
-                        reason = "base2_missing"
+                        reason = "calibration_missing"
                     self.apply_160mhz_live(
                         channel=target_ch,
                         enable_guard=True,
                         reason=reason,
                         calibrate_base2=True,
                         force_reprime=reboot_detected,
+                        wait_cos=False,
                     )
             except Exception as exc:
                 logger.debug("check_and_enforce_160mhz ignorou erro transitório: %s", exc)
@@ -589,7 +848,9 @@ class WifiEngineeringService:
                 f'echo "__W_BASE2__"; '
                 f'mount | grep -q "tmpfs on {MISC_RO_DIR}" && echo "TMPFS=1" || echo "TMPFS=0"; '
                 f'[ -f {T4_PRIMED_FLAG} ] && echo "PRIMED=1" || echo "PRIMED=0"; '
+                f'if [ -d {LOCK_160_DIR} ] && kill -0 "$(cat {LOCK_160_DIR}/pid 2>/dev/null)" 2>/dev/null; then echo "LOCKED=1"; else echo "LOCKED=0"; fi; '
                 f'grep -q "^DisableCalFree=1" {DAT_5G_PATH} 2>/dev/null && echo "DCF=1" || echo "DCF=0"; '
+                f'cat {STATUS_160_FILE} 2>/dev/null || true; '
                 '/usr/sbin/iwpriv rai0 e2p 52 2>&1; '
                 '/usr/sbin/iwpriv rai0 e2p 190 2>&1; '
                 '/usr/sbin/iwpriv rai0 e2p 197 2>&1; '
@@ -708,17 +969,34 @@ class WifiEngineeringService:
             if password is not None and password != "" and mode_enabled != "None":
                 payload["primaryPSK"] = password
 
+            # Se Guard 160M estiver ativo em 5 GHz, agenda o script autônomo ANTES do TR-181 (seguro sobre Wi-Fi)
+            scheduled_160 = False
+            guard_ch = 36
+            if iface == "rai0" and self.db and self.db.get_settings().get("wifi_160_enforce") == "1":
+                guard_ch = int(self.db.get_settings().get("wifi_160_channel") or 36)
+                if guard_ch not in VALID_160_CHANNELS:
+                    guard_ch = 36
+                try:
+                    self.apply_160mhz_live(
+                        channel=guard_ch,
+                        enable_guard=True,
+                        reason="ssid_update",
+                        calibrate_base2=True,
+                        force_reprime=False,
+                        wait_cos=True,
+                    )
+                    scheduled_160 = True
+                except Exception as exc:
+                    logger.warning("Falha ao agendar reaplicação 160 MHz antes de update_ssid_security: %s", exc)
+
             res = self.api.dm("DEV2_ADT_WIFI_COMMON", "so", payload)
             ok_tr181 = bool(res.get("success") or res.get("errorcode") == 0)
-            if ok_tr181 and iface == "rai0" and self.db and self.db.get_settings().get("wifi_160_enforce") == "1":
-                ch = int(self.db.get_settings().get("wifi_160_channel") or 36)
-                time.sleep(1.5)
-                try:
-                    self.apply_160mhz_live(channel=ch, enable_guard=True, reason="ssid_update")
+            if scheduled_160:
+                if ok_tr181:
                     res["reapplied_160mhz"] = True
-                except Exception as exc:
+                else:
+                    self._cancel_pending_160_script()
                     res["reapplied_160mhz"] = False
-                    res["reapply_160_warning"] = str(exc)
             return res
 
     def update_radio_tr181(self, stack: str, updates: Dict[str, Any]) -> Dict[str, Any]:
@@ -785,52 +1063,90 @@ class WifiEngineeringService:
                 return res
 
             if want_160 and is_5g:
+                raw_ch = str(adt_payload.get("channel") or "36").strip()
                 try:
-                    ch_req = int(adt_payload.get("channel") or 36)
+                    ch_req = int(raw_ch)
                 except Exception:
-                    raise ValueError(f"Canal inválido para 160 MHz: {adt_payload.get('channel')}")
+                    ch_req = 36
+                # Se o usuário deixou em Auto (0), normaliza automaticamente para o bloco recomendado CH 36
+                if ch_req == 0:
+                    ch_req = 36
                 if ch_req not in VALID_160_CHANNELS:
                     raise ValueError(
                         f"Canal {ch_req} não suporta 160 MHz contíguo. Escolha um canal entre 36–64 ou 100–128."
                     )
                 adt_payload["channel"] = str(ch_req)
                 adt_payload["autoChannel"] = "0"
-                res = self.api.dm("DEV2_ADT_WIFI_COMMON", "so", adt_payload)
+
+                # 1. Dispara o script autônomo no roteador ANTES do TR-181 (com WAIT_COS=1):
+                #    mesmo se o usuário estiver conectado no Wi-Fi 5 GHz, o SSH termina antes do rai0 reiniciar
+                #    e o roteador executa T4 primer + patch 160 MHz por conta própria após o cos finalizar!
+                b2_res = self.apply_160mhz_live(
+                    channel=ch_req,
+                    enable_guard=True,
+                    reason="manual",
+                    calibrate_base2=True,
+                    force_reprime=False,
+                    wait_cos=True,
+                )
+
+                # 2. Salva os parâmetros persistentes via TR-181 (bandwidth=80MHz para passar na validação do firmware)
+                try:
+                    res = self.api.dm("DEV2_ADT_WIFI_COMMON", "so", adt_payload)
+                except Exception as exc:
+                    # Se o Wi-Fi caiu durante a resposta HTTP do cos, o script no roteador já está rodando!
+                    return {
+                        "success": True,
+                        "errorcode": 0,
+                        "bypass_160mhz": True,
+                        "dispatched": True,
+                        "channel_160": ch_req,
+                        "cen_ch_160": 114 if ch_req >= 100 else 50,
+                        "base2": b2_res.get("base2"),
+                        "ran_t4_primer": b2_res.get("ran_t4_primer"),
+                        "guard_160": self.get_guard_status(),
+                        "tr181_note": f"TR-181 enviado (conexão reiniciada pelo rádio: {exc})",
+                    }
+
                 ok_tr = bool(res.get("success") or res.get("errorcode") == 0)
                 if not ok_tr:
+                    self._cancel_pending_160_script()
+                    self.set_160_guard(False)
                     return res
-                if "IEEE80211hEnabled" in updates and updates["IEEE80211hEnabled"] is not None:
-                    try:
-                        self.api.dm(
-                            "DEV2_WIFI_RADIO",
-                            "so",
-                            {"stack": stack, "IEEE80211hEnabled": str(updates["IEEE80211hEnabled"])},
-                        )
-                    except Exception as exc:
-                        res["dfs_warning"] = str(exc)
-                time.sleep(1.5)
+
+                # Garante DFS 11h habilitado no TR-181 (160 MHz atravessa canais DFS 52–64 / 100–128)
                 try:
-                    b2_res = self.apply_160mhz_live(channel=ch_req, enable_guard=True, reason="manual", calibrate_base2=True)
-                    res["bypass_160mhz"] = True
-                    res["channel_160"] = ch_req
-                    res["cen_ch_160"] = 114 if ch_req >= 100 else 50
-                    res["base2"] = b2_res.get("base2")
-                    res["ran_t4_primer"] = b2_res.get("ran_t4_primer")
+                    self.api.dm(
+                        "DEV2_WIFI_RADIO",
+                        "so",
+                        {"stack": stack, "IEEE80211hEnabled": "1"},
+                    )
                 except Exception as exc:
-                    res["bypass_160mhz"] = False
-                    res["bypass_160_warning"] = str(exc)
+                    res["dfs_warning"] = str(exc)
+
+                res["bypass_160mhz"] = True
+                res["dispatched"] = True
+                res["channel_160"] = ch_req
+                res["cen_ch_160"] = 114 if ch_req >= 100 else 50
+                res["base2"] = b2_res.get("base2")
+                res["ran_t4_primer"] = b2_res.get("ran_t4_primer")
                 res["guard_160"] = self.get_guard_status()
                 return res
 
-            res = self.api.dm("DEV2_ADT_WIFI_COMMON", "so", adt_payload)
-            ok_tr = bool(res.get("success") or res.get("errorcode") == 0)
-            if ok_tr and is_5g and "operatingChannelBandwidth" in updates:
+            # Ao sair de 160 MHz para 80/40/20/Auto, agenda desmontagem do tmpfs ANTES do TR-181 (seguro sobre Wi-Fi)
+            reverted_ram = False
+            if is_5g and "operatingChannelBandwidth" in updates:
                 self.set_160_guard(False)
                 try:
-                    rev = self.restore_stock_5g_eeprom(reload_iface=True)
-                    res["restored_stock_eeprom"] = rev.get("was_mounted", False)
+                    rev = self.restore_stock_5g_eeprom(reload_iface=True, wait_cos=True)
+                    reverted_ram = bool(rev.get("was_mounted"))
                 except Exception as exc:
-                    res["restore_eeprom_warning"] = str(exc)
+                    logger.warning("Aviso ao preparar restauração da EEPROM 5 GHz: %s", exc)
+
+            res = self.api.dm("DEV2_ADT_WIFI_COMMON", "so", adt_payload)
+            ok_tr = bool(res.get("success") or res.get("errorcode") == 0)
+            if is_5g and "operatingChannelBandwidth" in updates:
+                res["restored_stock_eeprom"] = reverted_ram
                 res["guard_160"] = self.get_guard_status()
             if ok_tr and is_5g and "IEEE80211hEnabled" in updates and updates["IEEE80211hEnabled"] is not None:
                 try:

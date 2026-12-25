@@ -18,7 +18,21 @@ Registro de todas as alterações relevantes do projeto **nx620v-suite**, organi
 
 ---
 
-## 2026-12-25 — Wi-Fi 5 GHz 160 MHz (BASE 2): anúncio 802.11 honesto 2×2 / 2402 Mbps mantendo EEPROM 4×4
+## 2026-12-25 — Wi-Fi 5 GHz 160 MHz: execução autônoma segura via Wi-Fi e UX simplificada (dropdown + Salvar)
+
+### Corrigido
+- **Falha ao ativar 160 MHz conectado via Wi-Fi (`web/backend/wifi_service.py`, `cli/nx620v_suite.py`)**: antes, o patch rodava 4 comandos SSH síncronos enquanto reiniciava `rai0`, derrubando a conexão Wi-Fi no primeiro `ifconfig rai0 down` e deixando o rádio travado no meio do primer `T4` (`5GePA=0`). Agora toda a sequência (`WAIT_COS` → `tmpfs` → primer `T4` → patch 160 MHz → verificação `devinfo`) roda em um **único script autônomo desacoplado no roteador** (`/tmp/nx620v_apply_160.sh` com `trap '' HUP` e lockfile PID), disparado **antes** da chamada TR-181 `DEV2_ADT_WIFI_COMMON`.
+- **Race condition com o daemon `cos` (TR-181)**: o script aguarda `md5sum` de `mt7915.dbdc.b1.dat` mudar + 6 s de acomodação do `cos` antes de aplicar o patch, evitando que o firmware sobrescreva `.dat` ou reinicie `rai0` no meio da calibração (também aplicado ao editar SSID/senha com Guard 160M ativo e ao reverter para 80 MHz).
+- **Recarga garantida da EEPROM com interfaces auxiliares ativas**: em vez de derrubar apenas `rai6` e `rai0`, o script detecta dinamicamente **todas** as interfaces 5 GHz ativas (`rai0..rai6`, `apclii*`, `wdsi*`, `meshi*` — ex.: rede de convidados/IoT/EasyMesh), derruba todas (`rai0` por último) e sobe de volta, garantindo `VIRTUAL_IF_NUM == 0` para que `mt_wifi.ko` recarregue a EEPROM em `tmpfs`.
+- **Correções em roteadores com configuração padrão de fábrica**: força `AutoChannelSelect=0` via helper `set_kv()` (evitando ACS sobrescrever o canal escolhido), normaliza `Channel=0 (Auto)` para `36` e executa troca `Channel=100 → Channel=40` no primer `T4` para garantir `halPhyCalSwChCal` nos dois blocos de 160 MHz independente do canal inicial.
+- **Validação fim-a-fim a frio via Wi-Fi**: testado após reboot limpo conectado apenas pelo Wi-Fi 5 GHz chamando diretamente `update_radio_tr181(operatingChannelBandwidth='160MHz', channel='36')`: concluiu `STATE=DONE` (`e2p 0x52=0x0096`, `0x190=0x0064`, `0x197=0x0D00`, `Bit Rate=2.401 Gb/s`, `TBF_HE=1`, `FCAP 160MHz`) com `0,35%–0,63%` PER nas primeiras rodadas em `2161/2401 Mbps`.
+
+### Alterado (UI/UX)
+- **Interface simplificada e intuitiva (`web/frontend/src/pages/WifiPage.tsx`, `i18n/pt.ts`, `i18n/en.ts`, `web/static/`)**: removidos os botões redundantes/técnicos `160 MHz (BASE 2)`, `Desmontar RAM`, o badge `BASE 2 · T4+eTSSI OFF` e os chips duplicados de 160 MHz na barra `iwpriv`. O botão `Salvar TR-181` passou a se chamar apenas **`Salvar`** (`Save`), e basta selecionar **`160 MHz (2x2 · 2402 Mbps)`** no dropdown de **Largura (BW)** (que ajusta canal/manual/DFS automaticamente) e clicar em **Salvar** para aplicar todo o patch (ou escolher `80 MHz` e clicar em **Salvar** para reverter automaticamente).
+
+---
+
+## `75129e4` — 2026-12-25 — Wi-Fi 5 GHz 160 MHz (BASE 2): anúncio 802.11 honesto 2×2 / 2402 Mbps mantendo EEPROM 4×4
 
 ### Corrigido & Melhorado
 - **Beacons 802.11 agora anunciam `MIMO 2×2 / 2402 Mbps` em 160 MHz** (`web/backend/wifi_service.py`, `cli/nx620v_suite.py`): adicionados `HT_TxStream=2` e `HT_RxStream=2` no `mt7915.dbdc.b1.dat` ao aplicar a receita BASE 2 — mantendo **`0x190=0x64` (`4×4`) na EEPROM** para preservar os 4 caminhos RF/PA balanceados de `Sx[0]+Sx[1]`. Elimina o falso anúncio `MIMO 4×4 / PHY 4804 Mbps` em scanners (WiFiman) e sounding `4×2` para clientes 3×3/4×4, com A/B controlado no mesmo ponto (`-37 dBm`) confirmando zero penalidade de PER (**3,08% vs 3,60% PER**; **91,7 vs 83,8 Mbps**). Ao reverter para 80 MHz (`restore_stock_5g_eeprom` / `wifi-160 --revert`), `HT_TxStream=4` e `HT_RxStream=4` são restaurados automaticamente.

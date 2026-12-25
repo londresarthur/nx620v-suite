@@ -50,6 +50,7 @@ import type { Wifi160Base2Status } from '../types/api';
 ChartJS.register(BarElement, CategoryScale, LinearScale, Legend, ChartTooltip);
 
 const CHANNELS_5G = [0, 36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165];
+const VALID_160_CHANNELS = new Set([36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128]);
 
 interface SsidForm {
   ssid: string;
@@ -147,7 +148,7 @@ export const WifiPage: React.FC = () => {
   const [txpLive5, setTxpLive5] = useState(100);
   const [driver5, setDriver5] = useState<{ is_160mhz?: boolean; channel?: number; cen_ch?: number }>({});
   const [base2, setBase2] = useState<Wifi160Base2Status>({});
-  const [calibrating160, setCalibrating160] = useState(false);
+  const [savingRadio, setSavingRadio] = useState(false);
   const [statsText, setStatsText] = useState('--');
   const [statHdr2, setStatHdr2] = useState('');
   const [statHdr5, setStatHdr5] = useState('');
@@ -299,6 +300,7 @@ export const WifiPage: React.FC = () => {
   };
 
   const saveRadio = async (iface: 'ra0' | 'rai0') => {
+    setSavingRadio(true);
     try {
       const updates =
         iface === 'ra0'
@@ -309,55 +311,26 @@ export const WifiPage: React.FC = () => {
         body: JSON.stringify({ stack: stacks[iface], updates }),
       });
       if (r.guard_160) setWifi160Guard(r.guard_160);
+      if (r.base2) setBase2(r.base2);
+      if (iface === 'rai0') {
+        apiFetch('/api/suites/boot-all')
+          .then((ba) => ba.boot_all && setBootAll(ba.boot_all))
+          .catch(() => {});
+      }
       const ok = isApiSuccess(r) || Boolean(r.bypass_160mhz);
       notify(
         r.bypass_160mhz
-          ? `5G saved + 160 MHz (CH ${r.channel_160}, CAC ~65s)`
+          ? `160 MHz aplicado (CH ${r.channel_160}) — calibrando rádio e aguardando CAC DFS (~90 s).`
           : ok
-            ? `Wi-Fi ${iface} saved (OK)`
-            : `Wi-Fi ${iface} failed (${r.error || r.errorcode})`,
+            ? `Wi-Fi ${iface} salvo (OK)`
+            : `Falha ao salvar ${iface} (${r.error || r.errorcode})`,
         ok ? 'success' : 'error'
       );
-      setTimeout(loadWifiFull, 1500);
-    } catch (e) {
-      notify((e as Error).message, 'error');
-    }
-  };
-
-  const force160 = async (ch: number, forceReprime = false) => {
-    setCalibrating160(true);
-    try {
-      const r = await apiFetch('/api/wifi/force-160', {
-        method: 'POST',
-        body: JSON.stringify({ channel: ch, enable_guard: true, calibrate_base2: true, force_reprime: forceReprime }),
-      });
-      if (r.guard) setWifi160Guard(r.guard);
-      if (r.base2) setBase2(r.base2);
-      apiFetch('/api/suites/boot-all')
-        .then((ba) => ba.boot_all && setBootAll(ba.boot_all))
-        .catch(() => {});
-      const tag = r.base2?.active ? (r.ran_t4_primer ? 'BASE 2 + T4 primer' : 'BASE 2') : '160 MHz';
-      notify(`160 MHz (${tag}) CH ${r.channel} — CAC DFS ~65s`, r.ok === false ? 'warning' : 'success');
-      setTimeout(loadWifiFull, 1500);
+      setTimeout(loadWifiFull, r.bypass_160mhz ? 3000 : 1500);
     } catch (e) {
       notify((e as Error).message, 'error');
     } finally {
-      setCalibrating160(false);
-    }
-  };
-
-  const revert160Ram = async () => {
-    setCalibrating160(true);
-    try {
-      const r = await apiFetch('/api/wifi/revert-160-ram', { method: 'POST' });
-      if (r.guard) setWifi160Guard(r.guard);
-      if (r.base2) setBase2(r.base2);
-      notify('5 GHz EEPROM RAM (tmpfs) unmounted — stock factory restored', r.ok ? 'success' : 'warning');
-      setTimeout(loadWifiFull, 1500);
-    } catch (e) {
-      notify((e as Error).message, 'error');
-    } finally {
-      setCalibrating160(false);
+      setSavingRadio(false);
     }
   };
 
@@ -680,8 +653,8 @@ export const WifiPage: React.FC = () => {
                     {t('wifi.setLive')}
                   </Button>
                 </Stack>
-                <Button size="small" variant="contained" onClick={() => saveRadio('ra0')}>
-                  {t('wifi.saveRadio')}
+                <Button size="small" variant="contained" disabled={savingRadio} onClick={() => saveRadio('ra0')}>
+                  {savingRadio ? t('wifi.savingRadio') : t('wifi.saveRadio')}
                 </Button>
               </Stack>
             </CardContent>
@@ -695,21 +668,24 @@ export const WifiPage: React.FC = () => {
               subheader={liveHdr5 || undefined}
               action={
                 <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap" useFlexGap>
-                  {driver5.is_160mhz && (
+                  {(base2.applying || wifi160Guard?.base2?.applying) ? (
+                    <Chip
+                      size="small"
+                      label={t('wifi.calibrating160')}
+                      sx={{ bgcolor: theme.m3.primaryContainer, color: theme.m3.onPrimaryContainer }}
+                    />
+                  ) : driver5.is_160mhz ? (
                     <Chip
                       size="small"
                       label={`160 MHz · CH ${driver5.channel || 36}`}
+                      title={
+                        (base2.active || wifi160Guard?.base2?.active)
+                          ? `160 MHz calibrado em RAM (e2p 0x52=${base2.e2p_52 || wifi160Guard?.base2?.e2p_52 || '0x0096'} · 0x197=${base2.e2p_197 || wifi160Guard?.base2?.e2p_197 || '0x0D00'})`
+                          : '160 MHz ativo no driver'
+                      }
                       sx={{ bgcolor: theme.m3.tertiaryContainer, color: theme.m3.onTertiaryContainer }}
                     />
-                  )}
-                  {(base2.active || wifi160Guard?.base2?.active) && (
-                    <Chip
-                      size="small"
-                      label={t('wifi.base2Active')}
-                      title={`e2p 0x52=${base2.e2p_52 || wifi160Guard?.base2?.e2p_52 || '0x0096'} · 0x197=${base2.e2p_197 || wifi160Guard?.base2?.e2p_197 || '0x0D00'} · 0x190=${base2.e2p_190 || wifi160Guard?.base2?.e2p_190 || '0x0064'}`}
-                      sx={{ bgcolor: theme.m3.primaryContainer, color: theme.m3.onPrimaryContainer }}
-                    />
-                  )}
+                  ) : null}
                   <Chip
                     size="small"
                     clickable
@@ -767,9 +743,24 @@ export const WifiPage: React.FC = () => {
                     <Select
                       label={t('wifi.bandwidth')}
                       value={r5.operatingChannelBandwidth}
-                      onChange={(e) => setR5({ ...r5, operatingChannelBandwidth: e.target.value })}
+                      onChange={(e) => {
+                        const bw = e.target.value;
+                        if (bw === '160MHz') {
+                          const curCh = Number(r5.channel);
+                          const nextCh = VALID_160_CHANNELS.has(curCh) ? r5.channel : '36';
+                          setR5({
+                            ...r5,
+                            operatingChannelBandwidth: bw,
+                            channel: nextCh,
+                            autoChannelEnable: '0',
+                            IEEE80211hEnabled: '1',
+                          });
+                        } else {
+                          setR5({ ...r5, operatingChannelBandwidth: bw });
+                        }
+                      }}
                     >
-                      <MenuItem value="160MHz">160 MHz</MenuItem>
+                      <MenuItem value="160MHz">160 MHz (2x2 · 2402 Mbps)</MenuItem>
                       <MenuItem value="80MHz">80 MHz (4x4)</MenuItem>
                       <MenuItem value="40MHz">40 MHz</MenuItem>
                       <MenuItem value="20MHz">20 MHz</MenuItem>
@@ -880,27 +871,9 @@ export const WifiPage: React.FC = () => {
                     {t('wifi.setLive')}
                   </Button>
                 </Stack>
-                <Stack direction="row" spacing={1}>
-                  <Button
-                    size="small"
-                    variant="outlined"
-                    disabled={calibrating160}
-                    onClick={() => {
-                      const ch = parseInt(r5.channel, 10);
-                      force160(ch >= 100 && ch <= 128 ? 100 : 36);
-                    }}
-                  >
-                    {calibrating160 ? t('wifi.activating160') : t('wifi.activate160')}
-                  </Button>
-                  {base2.tmpfs_mounted && (
-                    <Button size="small" variant="text" color="warning" disabled={calibrating160} onClick={revert160Ram}>
-                      {t('wifi.revert160Ram')}
-                    </Button>
-                  )}
-                  <Button size="small" variant="contained" disabled={calibrating160} onClick={() => saveRadio('rai0')}>
-                    {t('wifi.saveRadio')}
-                  </Button>
-                </Stack>
+                <Button size="small" variant="contained" disabled={savingRadio} onClick={() => saveRadio('rai0')}>
+                  {savingRadio ? t('wifi.savingRadio') : t('wifi.saveRadio')}
+                </Button>
               </Stack>
             </CardContent>
           </Card>
@@ -922,8 +895,6 @@ export const WifiPage: React.FC = () => {
         />
         <CardContent>
           <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap mb={2}>
-            <Chip size="small" clickable label="160 MHz (CH 36)" onClick={() => force160(36)} />
-            <Chip size="small" clickable label="160 MHz (CH 100)" onClick={() => force160(100)} />
             <Chip size="small" clickable label="80 MHz" onClick={() => runIwpriv(iwIface, 'VhtBw', '1')} />
             <Chip size="small" clickable label="OFDMA ON" onClick={() => runIwpriv(iwIface, 'MuOfdma', '1')} />
             <Chip size="small" clickable label="OFDMA OFF" onClick={() => runIwpriv(iwIface, 'MuOfdma', '0')} />

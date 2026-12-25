@@ -322,105 +322,131 @@ def cmd_wifi_160(
         return
 
     if revert:
-        print("Desmontando tmpfs de /var/run/misc/misc_ro e restaurando 5 GHz stock (80 MHz)...")
+        print("Desmontando tmpfs de /var/run/misc/misc_ro e agendando restauração 5 GHz stock (80 MHz, seguro via Wi-Fi)...")
+        script = """#!/bin/sh
+trap '' HUP
+PATH=/usr/sbin:/sbin:/usr/bin:/bin
+export PATH
+if mount | grep -q "tmpfs on /var/run/misc/misc_ro"; then umount /var/run/misc/misc_ro 2>/dev/null || true; fi
+rm -rf /tmp/nx620v_misc_ro_orig /tmp/nx620v_160_t4_primed /tmp/nx620v_b1.dat.base /tmp/nx620v_160.status
+DAT_FILE="/var/Wireless/RT2860AP/mt7915.dbdc.b1.dat"
+sed -i 's/^VHT_BW=.*/VHT_BW=1/' "$DAT_FILE" 2>/dev/null || true
+sed -i 's/^HT_TxStream=.*/HT_TxStream=4/' "$DAT_FILE" 2>/dev/null || true
+sed -i 's/^HT_RxStream=.*/HT_RxStream=4/' "$DAT_FILE" 2>/dev/null || true
+if grep -q '^DisableCalFree=' "$DAT_FILE" 2>/dev/null; then sed -i 's/^DisableCalFree=.*/DisableCalFree=0/' "$DAT_FILE"; fi
+UP_IFACES=$(/sbin/ifconfig 2>/dev/null | awk '/^(rai|apclii|wdsi|meshi)[0-9]+[ \\t]/ {print $1}')
+for ifc in $UP_IFACES; do [ "$ifc" = "rai0" ] && continue; /sbin/ifconfig "$ifc" down 2>/dev/null || true; done
+/sbin/ifconfig rai0 down 2>/dev/null || true
+sleep 2
+/sbin/ifconfig rai0 up 2>/dev/null || true
+for ifc in $UP_IFACES; do [ "$ifc" = "rai0" ] && continue; /sbin/ifconfig "$ifc" up 2>/dev/null || true; done
+"""
         out = modem.run_shell(
             [
-                'if mount | grep -q "tmpfs on /var/run/misc/misc_ro"; then umount /var/run/misc/misc_ro 2>&1 || true; fi',
-                "rm -rf /tmp/nx620v_misc_ro_orig /tmp/nx620v_160_t4_primed /tmp/nx620v_b1.dat.pre_t4",
-                "sed -i 's/^VHT_BW=.*/VHT_BW=1/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
-                "sed -i 's/^HT_TxStream=.*/HT_TxStream=4/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
-                "sed -i 's/^HT_RxStream=.*/HT_RxStream=4/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
-                "if grep -q '^DisableCalFree=' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat; then sed -i 's/^DisableCalFree=.*/DisableCalFree=0/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat; fi",
-                "/sbin/ifconfig rai6 down 2>/dev/null || true; /sbin/ifconfig rai0 down; sleep 2",
-                "/sbin/ifconfig rai0 up; /sbin/ifconfig rai6 up 2>/dev/null || true; sleep 2",
-                'mount | grep "/var/run/misc/misc_ro"',
-                "/usr/sbin/iwpriv rai0 e2p 52; /usr/sbin/iwpriv rai0 e2p 197",
+                "cat << 'NXREV_EOF' > /tmp/nx620v_revert_160.sh",
+                script,
+                "NXREV_EOF",
+                "chmod +x /tmp/nx620v_revert_160.sh",
+                "(/bin/sh /tmp/nx620v_revert_160.sh </dev/null >/tmp/nx620v_revert_160.log 2>&1 &)",
+                "sleep 0.3; echo REVERT_DISPATCHED",
             ],
-            timeout=30.0,
+            timeout=15.0,
         )
-        print(out.strip())
+        print("OK! Restauração disparada no roteador (aguarde ~10 s)." if "REVERT_DISPATCHED" in out else out.strip())
         return
 
     if channel not in VALID_160_CHANNELS:
         raise ValueError(f"Canal {channel} não suporta 160 MHz contíguo (use 36..64 ou 100..128).")
 
-    print(f"[1/3] Montando tmpfs 2 MB em RAM sobre /var/run/misc/misc_ro (flash ro intacta)...")
-    out_m = modem.run_shell(
+    fp = "1" if reprime else "0"
+    script = f"""#!/bin/sh
+trap '' HUP
+PATH=/usr/sbin:/sbin:/usr/bin:/bin
+export PATH
+TARGET_CH={channel}
+FORCE_REPRIME={fp}
+MISC_DIR="/var/run/misc/misc_ro"
+MISC_BAK="/tmp/nx620v_misc_ro_orig"
+E2P_FILE="$MISC_DIR/0x01A40000"
+E2P_ORIG="$MISC_BAK/0x01A40000"
+DAT_FILE="/var/Wireless/RT2860AP/mt7915.dbdc.b1.dat"
+DAT_BASE="/tmp/nx620v_b1.dat.base"
+PRIMED_FLAG="/tmp/nx620v_160_t4_primed"
+STATUS_FILE="/tmp/nx620v_160.status"
+LOCK_DIR="/tmp/nx620v_160.lockdir"
+if [ -d "$LOCK_DIR" ]; then
+    OLD_PID=$(cat "$LOCK_DIR/pid" 2>/dev/null || echo "")
+    if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then exit 0; fi
+    rm -rf "$LOCK_DIR"
+fi
+mkdir -p "$LOCK_DIR" || exit 1
+echo $$ > "$LOCK_DIR/pid"
+trap 'rm -rf "$LOCK_DIR"' EXIT INT TERM
+set_status() {{ echo "STATE=$1" > "$STATUS_FILE"; echo "CHANNEL=$TARGET_CH" >> "$STATUS_FILE"; [ -n "$2" ] && echo "DETAIL=$2" >> "$STATUS_FILE"; }}
+set_kv() {{ if grep -q "^$1=" "$DAT_FILE" 2>/dev/null; then sed -i "s/^$1=.*/$1=$2/" "$DAT_FILE"; else echo "$1=$2" >> "$DAT_FILE"; fi; }}
+get_5g_up_ifaces() {{ /sbin/ifconfig 2>/dev/null | awk '/^(rai|apclii|wdsi|meshi)[0-9]+[ \\t]/ {{print $1}}'; }}
+down_all_5g() {{ for ifc in $1; do [ "$ifc" = "rai0" ] && continue; /sbin/ifconfig "$ifc" down 2>/dev/null || true; done; /sbin/ifconfig rai0 down 2>/dev/null || true; }}
+up_all_5g() {{ /sbin/ifconfig rai0 up 2>/dev/null || true; for ifc in $1; do [ "$ifc" = "rai0" ] && continue; /sbin/ifconfig "$ifc" up 2>/dev/null || true; done; }}
+if mount | grep -q "tmpfs on $MISC_DIR" && [ ! -f "$E2P_ORIG" ]; then umount "$MISC_DIR" 2>/dev/null || exit 10; fi
+if ! mount | grep -q "tmpfs on $MISC_DIR"; then
+    rm -rf "$MISC_BAK"; mkdir -p "$MISC_BAK"
+    cp -a "$MISC_DIR/." "$MISC_BAK/" || exit 11
+    mount -t tmpfs -o size=2M tmpfs "$MISC_DIR" || exit 12
+    cp -a "$MISC_BAK/." "$MISC_DIR/" || exit 13
+fi
+mount | grep -q "tmpfs on $MISC_DIR" && [ -f "$E2P_ORIG" ] || exit 14
+UP_IFACES=$(get_5g_up_ifaces)
+case " $UP_IFACES " in *" rai0 "*) ;; *) UP_IFACES="rai0 $UP_IFACES" ;; esac
+cp "$DAT_FILE" "$DAT_BASE"
+if [ "$FORCE_REPRIME" = "1" ] || [ ! -f "$PRIMED_FLAG" ]; then
+    set_status "PRIMING_T4" "calibrando SRAM N9"
+    cp "$E2P_ORIG" "$E2P_FILE"; chmod 644 "$E2P_FILE"
+    echo -ne "\\x00" | dd of="$E2P_FILE" bs=1 seek=$((0x196)) conv=notrunc 2>/dev/null
+    echo -ne "\\x00" | dd of="$E2P_FILE" bs=1 seek=$((0x197)) conv=notrunc 2>/dev/null
+    echo -ne "\\x00" | dd of="$E2P_FILE" bs=1 seek=$((0x198)) conv=notrunc 2>/dev/null
+    set_kv AutoChannelSelect 0; set_kv Channel 36; set_kv HT_BW 1; set_kv VHT_BW 2; set_kv IEEE80211H 0; set_kv DfsEnable 0
+    down_all_5g "$UP_IFACES"; sleep 2; /sbin/ifconfig rai0 up 2>/dev/null || true; sleep 2
+    /usr/sbin/iwpriv rai0 set HtBw=1 >/dev/null 2>&1 || true
+    /usr/sbin/iwpriv rai0 set VhtBw=2 >/dev/null 2>&1 || true
+    /usr/sbin/iwpriv rai0 set Channel=100 >/dev/null 2>&1 || true; sleep 2
+    /usr/sbin/iwpriv rai0 set Channel=40 >/dev/null 2>&1 || true; sleep 2
+    touch "$PRIMED_FLAG"
+fi
+set_status "APPLYING_160" "aplicando 160 MHz CH $TARGET_CH"
+cp "$DAT_BASE" "$DAT_FILE"; cp "$E2P_ORIG" "$E2P_FILE"; chmod 644 "$E2P_FILE"
+echo -ne "\\x96" | dd of="$E2P_FILE" bs=1 seek=$((0x52)) conv=notrunc 2>/dev/null
+echo -ne "\\x00" | dd of="$E2P_FILE" bs=1 seek=$((0x197)) conv=notrunc 2>/dev/null
+set_kv AutoChannelSelect 0; set_kv Channel "$TARGET_CH"; set_kv HT_BW 1; set_kv VHT_BW 2
+set_kv HT_TxStream 2; set_kv HT_RxStream 2; set_kv IEEE80211H 1; set_kv DfsEnable 1; set_kv DisableCalFree 1
+down_all_5g "$UP_IFACES"; sleep 2; up_all_5g "$UP_IFACES"; sleep 3
+MARK="NX160CHK_$$"
+echo "$MARK" > /dev/kmsg 2>/dev/null || true
+/usr/sbin/iwpriv rai0 show devinfo >/dev/null 2>&1 || true
+WDEV0=$(dmesg | tail -n 450 | awk -v m="$MARK" 'index($0,m){{f=1;next}} f{{print}}' | awk '/wdev\\(0\\)/{{p=1;next}} /wdev\\([1-9]\\)/{{p=0}} p{{print}}')
+if ! echo "$WDEV0" | grep -q "160C" || ! echo "$WDEV0" | grep -qE "channel[[:space:]]*:[[:space:]]*$TARGET_CH$"; then
+    /usr/sbin/iwpriv rai0 set HtBw=1 >/dev/null 2>&1 || true
+    /usr/sbin/iwpriv rai0 set VhtBw=2 >/dev/null 2>&1 || true
+    /usr/sbin/iwpriv rai0 set Channel="$TARGET_CH" >/dev/null 2>&1 || true
+fi
+set_status "DONE" "ch=$TARGET_CH"
+"""
+    out = modem.run_shell(
         [
-            'if ! mount | grep -q "tmpfs on /var/run/misc/misc_ro"; then '
-            "rm -rf /tmp/nx620v_misc_ro_orig; mkdir -p /tmp/nx620v_misc_ro_orig; "
-            "cp -a /var/run/misc/misc_ro/. /tmp/nx620v_misc_ro_orig/ || exit 11; "
-            "mount -t tmpfs -o size=2M tmpfs /var/run/misc/misc_ro || exit 12; "
-            "cp -a /tmp/nx620v_misc_ro_orig/. /var/run/misc/misc_ro/ || exit 13; fi",
-            'mount | grep -q "tmpfs on /var/run/misc/misc_ro" || exit 14',
-            '[ -f /tmp/nx620v_160_t4_primed ] && echo "PRIMED=1" || echo "PRIMED=0"',
-            "echo TMPFS_OK",
+            "cat << 'NX160_EOF' > /tmp/nx620v_apply_160.sh",
+            script,
+            "NX160_EOF",
+            "chmod +x /tmp/nx620v_apply_160.sh",
+            "(/bin/sh /tmp/nx620v_apply_160.sh </dev/null >/tmp/nx620v_160.log 2>&1 &)",
+            "sleep 0.3; echo APPLY_160_DISPATCHED",
         ],
-        timeout=18.0,
+        timeout=15.0,
     )
-    if "TMPFS_OK" not in out_m:
-        raise RuntimeError(f"Falha ao preparar tmpfs seguro (abortado): {out_m.strip()}")
-
-    already_primed = "PRIMED=1" in out_m
-    if reprime or not already_primed:
-        print("[2/3] Executando primer de calibração T4 em RAM (5GePA=0 -> ~463 ms de calibração N9 na SRAM)...")
-        modem.run_shell(
-            [
-                'mount | grep -q "tmpfs on /var/run/misc/misc_ro" || exit 21',
-                "cp /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat /tmp/nx620v_b1.dat.pre_t4",
-                "cp /tmp/nx620v_misc_ro_orig/0x01A40000 /var/run/misc/misc_ro/0x01A40000",
-                "chmod 644 /var/run/misc/misc_ro/0x01A40000",
-                'echo -ne "\\x00" | dd of=/var/run/misc/misc_ro/0x01A40000 bs=1 seek=$((0x196)) conv=notrunc 2>/dev/null',
-                'echo -ne "\\x00" | dd of=/var/run/misc/misc_ro/0x01A40000 bs=1 seek=$((0x197)) conv=notrunc 2>/dev/null',
-                'echo -ne "\\x00" | dd of=/var/run/misc/misc_ro/0x01A40000 bs=1 seek=$((0x198)) conv=notrunc 2>/dev/null',
-                "sed -i 's/^Channel=.*/Channel=36/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
-                "sed -i 's/^VHT_BW=.*/VHT_BW=2/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
-                "sed -i 's/^HT_BW=.*/HT_BW=1/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
-                "sed -i 's/^IEEE80211H=.*/IEEE80211H=0/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
-                "sed -i 's/^DfsEnable=.*/DfsEnable=0/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
-                "/sbin/ifconfig rai6 down 2>/dev/null || true; /sbin/ifconfig rai0 down; sleep 2",
-                "/sbin/ifconfig rai0 up; /sbin/ifconfig rai6 up 2>/dev/null || true; sleep 2",
-            ],
-            timeout=30.0,
-        )
-        trig = []
-        if channel >= 100:
-            trig.append("/usr/sbin/iwpriv rai0 set Channel=100; sleep 2")
-        trig.append("/usr/sbin/iwpriv rai0 set Channel=40; sleep 2")
-        trig.append("touch /tmp/nx620v_160_t4_primed")
-        modem.run_shell(trig, timeout=20.0)
-    else:
-        print("[2/3] Primer T4 já ativo neste boot (use --reprime para forçar nova calibração).")
-
-    print(f"[3/3] Aplicando receita BASE 2 (0x52=0x96, 0x197=0x00, DisableCalFree=1, EEPROM 4x4 + Beacon 2x2, BF ON, TxPower=100%) no CH {channel}...")
-    out_f = modem.run_shell(
-        [
-            'mount | grep -q "tmpfs on /var/run/misc/misc_ro" || exit 31',
-            "[ -f /tmp/nx620v_b1.dat.pre_t4 ] && cp /tmp/nx620v_b1.dat.pre_t4 /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
-            "cp /tmp/nx620v_misc_ro_orig/0x01A40000 /var/run/misc/misc_ro/0x01A40000",
-            "chmod 644 /var/run/misc/misc_ro/0x01A40000",
-            'echo -ne "\\x96" | dd of=/var/run/misc/misc_ro/0x01A40000 bs=1 seek=$((0x52)) conv=notrunc 2>/dev/null',
-            'echo -ne "\\x00" | dd of=/var/run/misc/misc_ro/0x01A40000 bs=1 seek=$((0x197)) conv=notrunc 2>/dev/null',
-            f"sed -i 's/^Channel=.*/Channel={channel}/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
-            "sed -i 's/^VHT_BW=.*/VHT_BW=2/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
-            "sed -i 's/^HT_BW=.*/HT_BW=1/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
-            "sed -i 's/^HT_TxStream=.*/HT_TxStream=2/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
-            "sed -i 's/^HT_RxStream=.*/HT_RxStream=2/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
-            "sed -i 's/^IEEE80211H=.*/IEEE80211H=1/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
-            "sed -i 's/^DfsEnable=.*/DfsEnable=1/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
-            "grep -q '^DisableCalFree=' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat "
-            "&& sed -i 's/^DisableCalFree=.*/DisableCalFree=1/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat "
-            "|| echo 'DisableCalFree=1' >> /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
-            "/sbin/ifconfig rai6 down 2>/dev/null || true; /sbin/ifconfig rai0 down; sleep 2",
-            "/sbin/ifconfig rai0 up; /sbin/ifconfig rai6 up 2>/dev/null || true; sleep 3",
-            f"/usr/sbin/iwpriv rai0 set HtBw=1; /usr/sbin/iwpriv rai0 set VhtBw=2; /usr/sbin/iwpriv rai0 set Channel={channel}",
-            "/usr/sbin/iwpriv rai0 e2p 52; /usr/sbin/iwpriv rai0 e2p 190; /usr/sbin/iwpriv rai0 e2p 197",
-        ],
-        timeout=30.0,
-    )
-    print(out_f.strip())
+    if "APPLY_160_DISPATCHED" not in out:
+        raise RuntimeError(f"Falha ao disparar calibração 160 MHz: {out.strip()}")
     cen = 114 if channel >= 100 else 50
-    print(f"OK! 160 MHz BASE 2 aplicado em RAM no canal {channel} (centro {cen}). Aguarde ~65 s de CAC DFS para o beacon subir.")
+    print(f"OK! Calibração 160 MHz disparada em background no roteador (CH {channel}, centro {cen}).")
+    print("Aguarde ~85 s (calibração em RAM + CAC DFS 65 s) — seguro mesmo conectado via Wi-Fi.")
+    print("Use `python cli/nx620v_suite.py wifi-160 --status` após a reconexão para confirmar.")
 
 
 def interactive_menu(args: argparse.Namespace) -> None:
