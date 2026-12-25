@@ -1,11 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Alert,
   Box,
   Button,
   Card,
   CardContent,
   CardHeader,
   Chip,
+  CircularProgress,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
   Divider,
   FormControl,
   FormControlLabel,
@@ -31,6 +37,7 @@ import {
 import VisibilityRoundedIcon from '@mui/icons-material/VisibilityRounded';
 import VisibilityOffRoundedIcon from '@mui/icons-material/VisibilityOffRounded';
 import RefreshRoundedIcon from '@mui/icons-material/RefreshRounded';
+import FileDownloadRoundedIcon from '@mui/icons-material/FileDownloadRounded';
 import {
   Chart as ChartJS,
   BarElement,
@@ -163,6 +170,53 @@ export const WifiPage: React.FC = () => {
   const [surveyNets, setSurveyNets] = useState<Array<Record<string, any>>>([]);
   const [surveyCounts, setSurveyCounts] = useState<Record<string, number>>({});
   const [surveyLoading, setSurveyLoading] = useState(false);
+
+  const [diagOpen, setDiagOpen] = useState(false);
+  const [diagLoading, setDiagLoading] = useState(false);
+  const [diagLoadSecs, setDiagLoadSecs] = useState<number>(0);
+  const [diagIncludeSurvey, setDiagIncludeSurvey] = useState(true);
+  const [diagRedactSsid, setDiagRedactSsid] = useState(false);
+  const [diagRedactMac, setDiagRedactMac] = useState(false);
+  const [diagLoadUrl, setDiagLoadUrl] = useState('');
+  const [diagNote, setDiagNote] = useState('');
+  const [diagResult, setDiagResult] = useState<Record<string, any> | null>(null);
+
+  const downloadDiagJson = (bundle: Record<string, any>) => {
+    const filename = String(bundle.filename || 'nx620v_wifi_diag.json');
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const runWifiDiagnostic = async () => {
+    setDiagLoading(true);
+    try {
+      const res = await apiFetch<Record<string, any>>('/api/wifi/diagnostic', {
+        method: 'POST',
+        body: JSON.stringify({
+          load_secs: diagLoadSecs,
+          include_survey: diagIncludeSurvey,
+          redact_ssid: diagRedactSsid,
+          redact_mac: diagRedactMac,
+          load_url: diagLoadSecs > 0 ? diagLoadUrl.trim() : '',
+          client_note: diagNote.trim(),
+        }),
+      });
+      setDiagResult(res);
+      downloadDiagJson(res);
+      notify(t('wifi.diagSaved', { file: res.filename || 'nx620v_wifi_diag.json' }), 'success');
+    } catch (e) {
+      notify((e as Error).message, 'error');
+    } finally {
+      setDiagLoading(false);
+    }
+  };
 
   const loadWifiFull = useCallback(async () => {
     try {
@@ -493,7 +547,15 @@ export const WifiPage: React.FC = () => {
 
   return (
     <Stack spacing={2}>
-      <Stack direction="row" justifyContent="flex-end">
+      <Stack direction="row" spacing={1} justifyContent="flex-end" flexWrap="wrap" useFlexGap>
+        <Button
+          size="small"
+          variant="outlined"
+          startIcon={<FileDownloadRoundedIcon />}
+          onClick={() => setDiagOpen(true)}
+        >
+          {t('wifi.diagBtn')}
+        </Button>
         <Button size="small" variant="outlined" startIcon={<RefreshRoundedIcon />} onClick={loadWifiFull}>
           {t('wifi.readFull')}
         </Button>
@@ -1059,6 +1121,161 @@ export const WifiPage: React.FC = () => {
           </Card>
         </Grid>
       </Grid>
+
+      <Dialog open={diagOpen} onClose={() => !diagLoading && setDiagOpen(false)} maxWidth="sm" fullWidth>
+        <DialogTitle>{t('wifi.diagTitle')}</DialogTitle>
+        <DialogContent dividers>
+          <Stack spacing={2}>
+            <Alert severity="info" variant="outlined">
+              {t('wifi.diagPrivacyInfo')}
+            </Alert>
+
+            <FormControl size="small" fullWidth>
+              <InputLabel>{t('wifi.diagModeLabel')}</InputLabel>
+              <Select
+                label={t('wifi.diagModeLabel')}
+                value={diagLoadSecs}
+                disabled={diagLoading}
+                onChange={(e) => setDiagLoadSecs(Number(e.target.value))}
+              >
+                <MenuItem value={0}>{t('wifi.diagModeInstant')}</MenuItem>
+                <MenuItem value={5}>{t('wifi.diagModeLoad5')}</MenuItem>
+                <MenuItem value={10}>{t('wifi.diagModeLoad10')}</MenuItem>
+              </Select>
+            </FormControl>
+
+            {diagLoadSecs > 0 && (
+              <TextField
+                size="small"
+                fullWidth
+                disabled={diagLoading}
+                label={t('wifi.diagLoadUrlLabel')}
+                placeholder={t('wifi.diagLoadUrlPlaceholder')}
+                value={diagLoadUrl}
+                onChange={(e) => setDiagLoadUrl(e.target.value)}
+              />
+            )}
+
+            <TextField
+              size="small"
+              fullWidth
+              disabled={diagLoading}
+              label={t('wifi.diagNoteLabel')}
+              placeholder={t('wifi.diagNotePlaceholder')}
+              value={diagNote}
+              onChange={(e) => setDiagNote(e.target.value)}
+              slotProps={{ htmlInput: { maxLength: 500 } }}
+            />
+
+            <Stack spacing={0.25}>
+              <FormControlLabel
+                control={
+                  <Switch
+                    size="small"
+                    disabled={diagLoading}
+                    checked={diagIncludeSurvey}
+                    onChange={(e) => setDiagIncludeSurvey(e.target.checked)}
+                  />
+                }
+                label={<Typography variant="body2">{t('wifi.diagIncludeSurvey')}</Typography>}
+              />
+              <FormControlLabel
+                control={
+                  <Switch
+                    size="small"
+                    disabled={diagLoading}
+                    checked={diagRedactSsid}
+                    onChange={(e) => setDiagRedactSsid(e.target.checked)}
+                  />
+                }
+                label={<Typography variant="body2">{t('wifi.diagRedactSsid')}</Typography>}
+              />
+              <FormControlLabel
+                control={
+                  <Switch
+                    size="small"
+                    disabled={diagLoading}
+                    checked={diagRedactMac}
+                    onChange={(e) => setDiagRedactMac(e.target.checked)}
+                  />
+                }
+                label={<Typography variant="body2">{t('wifi.diagRedactMac')}</Typography>}
+              />
+            </Stack>
+
+            {diagResult && (
+              <Box
+                sx={{
+                  p: 1.5,
+                  borderRadius: 2,
+                  bgcolor: theme.m3.surfaceContainerLow,
+                  border: `1px solid ${theme.m3.outlineVariant}`,
+                }}
+              >
+                <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap mb={1}>
+                  <Chip
+                    size="small"
+                    label={`${diagResult.driver_and_kernel?.driver_5g?.bw || '?'} · CH ${diagResult.driver_and_kernel?.driver_5g?.channel ?? '?'}`}
+                  />
+                  <Chip
+                    size="small"
+                    color={diagResult.system_and_eeprom?.t4_primed ? 'success' : 'warning'}
+                    label={`T4: ${diagResult.system_and_eeprom?.t4_primed ? 'OK' : 'OFF'}`}
+                  />
+                  {diagResult.clients_and_load?.stat_post?.temp_c !== undefined && (
+                    <Chip size="small" label={`${diagResult.clients_and_load.stat_post.temp_c}°C`} />
+                  )}
+                  {diagResult.clients_and_load?.stat_post?.tx_per_pct !== undefined && (
+                    <Chip size="small" label={`TX PER ${diagResult.clients_and_load.stat_post.tx_per_pct}%`} />
+                  )}
+                  {diagResult.clients_and_load?.load_window?.http_load?.mbps !== undefined && (
+                    <Chip
+                      size="small"
+                      color="primary"
+                      label={`${diagResult.clients_and_load.load_window.http_load.mbps} Mbps`}
+                    />
+                  )}
+                </Stack>
+                <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600 }}>
+                  {t('wifi.diagHintsTitle')}:
+                </Typography>
+                <Box component="ul" sx={{ m: 0, mt: 0.5, pl: 2.25 }}>
+                  {(diagResult.auto_hints || []).map((h: string, i: number) => (
+                    <Typography key={i} component="li" variant="caption" sx={{ mb: 0.25 }}>
+                      {h}
+                    </Typography>
+                  ))}
+                </Box>
+              </Box>
+            )}
+          </Stack>
+        </DialogContent>
+        <DialogActions>
+          {diagResult && (
+            <Button
+              size="small"
+              variant="outlined"
+              disabled={diagLoading}
+              startIcon={<FileDownloadRoundedIcon />}
+              onClick={() => downloadDiagJson(diagResult)}
+            >
+              {t('wifi.diagDownloadAgain')}
+            </Button>
+          )}
+          <Button size="small" disabled={diagLoading} onClick={() => setDiagOpen(false)}>
+            {t('wifi.diagClose')}
+          </Button>
+          <Button
+            size="small"
+            variant="contained"
+            disabled={diagLoading}
+            startIcon={diagLoading ? <CircularProgress size={14} color="inherit" /> : <FileDownloadRoundedIcon />}
+            onClick={runWifiDiagnostic}
+          >
+            {diagLoading ? t('wifi.diagCollecting') : t('wifi.diagCollect')}
+          </Button>
+        </DialogActions>
+      </Dialog>
     </Stack>
   );
 };

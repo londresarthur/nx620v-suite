@@ -4,6 +4,29 @@ Registro de todas as alterações relevantes do projeto **nx620v-suite**, organi
 
 ---
 
+## 2026-12-25 — Coletor de diagnóstico Wi-Fi 5 GHz / 160 MHz em 1 clique (`.json` sanitizado, Web NOC + CLI)
+
+### Adicionado — Backend (`web/backend/wifi_service.py`, `web/backend/app.py`)
+- **`WifiEngineeringService.collect_wifi_diagnostic()` e endpoint `POST /api/wifi/diagnostic`**:
+  - Coleta 100% somente leitura em RAM (zero escrita em flash ou alteração de estado do roteador), reunindo em um único pacote JSON (`schema_version: 1`) todos os dados necessários para depuração remota de unidades com baixo throughput ou PER alto em 160 MHz:
+    1. **Sistema & EEPROM RF**: `platform_ver`, `vendor_info`, `uptime`, CPU/governor, estado do HWNAT, montagens `tmpfs`/`misc_ro`, `md5sum` da EEPROM, flag `T4`, status/log do script 160 MHz, registradores-chave (`0x52`, `0x62`, `0x190`, `0x196..0x198`), tabelas RF de backoff por MCS e potência base (`0x2a0..0x30a` e `0x34a..0x376` via `iwpriv rai0 e2p`, pulando bytes de MAC `0x04..0x09`) e `mt7915.dbdc.b1.dat` sanitizado.
+    2. **Driver & Kernel**: `devinfo` real (`channel`, `cen_ch`, `bw`, `vht_bw`), `ShowDfsRDMode` (`RDMode`), thresholds MEC de A-MSDU (`mec_ctrl=0-2`), estado `base2`/`guard_160` e `dmesg` filtrado (eventos `DfsSwitch`, `Bypass load DPD`, `MtCmdChannelSwitch`, `EDCCA`, `T/RX stream`, `DfsCac`, `FWCmdTimeout`, `assert`).
+    3. **Espectro & Contadores de Ar**: `SiteSurvey` 5 GHz (opcional via `include_survey`) + `mibinfo` da banda 0 (`ChannelIdleCnt`, `CCA_NAV_Tx_Time`, `Prim/Sec CCA`, `Prim ED`, distribuição `Tx 20/40/80/160MHz`, `MPDUs/AMPDU`, `AMPDU MPDU PER`).
+    4. **Clientes & Janela sob Carga (0–15 s)**: suporta 3 modos (`instant_snapshot`, `passive_window` enquanto o usuário roda Speedtest/OpenSpeedTest e `http_burst` opcional com 4 fluxos HTTP paralelos via `load_url`), registrando `iwpriv rai0 stat` pré/pós (deltas de `TX/RX PER`, `cpu_busy_pct`, `bytes_per_mpdu`), `stainfo` no meio da janela (RSSI por cadeia, BW, MCS, GI, taxa PHY), `amsduinfo`, `bainfo` e `wtbl` dos clientes ativos.
+  - **Sanitização obrigatória e privacidade**: `sanitize_mt7915_dat()` mascara **sempre** qualquer chave contendo segredos (`PSK`, `Pass`, `Key*Str`, `Secret`, `Pin`, `Token`, `Radius`, `PMK`, `WEP`, `DefaultKey` → `***REDACTED***`), com flags opcionais `redact_ssid` e `redact_mac` para anonimizar SSIDs e MACs em `.dat`, `SiteSurvey`, `stainfo` e `bainfo`.
+  - **Triagem automática (`build_wifi_diag_hints`)**: gera pistas imediatas (ex.: 160 MHz inativo, primer `T4` ausente, `eTSSI` ainda ligado, `DisableCalFree!=1`, otimizações MAC ausentes, `RD_SILENCE_MODE`, TX PER > 5%, cliente negociando 80 MHz ou `1S`, vizinho forte no canal primário).
+
+### Adicionado — CLI (`cli/nx620v_suite.py`)
+- Novo subcomando **`wifi-diag`** (zero dependências externas, mesmo schema JSON do backend) com flags `-o/--output`, `--load-secs`, `--load-url`, `--no-survey`, `--redact-ssid`, `--redact-mac` e `--note`, salvando o `.json` localmente e imprimindo o resumo RF + pistas automáticas no terminal.
+
+### Adicionado — Frontend React/TS (`web/frontend/`, bundle atualizado em `web/static/`)
+- Botão **`Diagnóstico Wi-Fi (.json)`** na barra superior da aba **Wi-Fi 6** (`WifiPage.tsx`, `i18n/pt.ts`, `i18n/en.ts`), abrindo diálogo com aviso de privacidade, seleção de modo (`Snapshot rápido ~6 s`, `Sob carga 5 s`, `Sob carga 10 s`), campo de observação, URL HTTP opcional sob carga, toggles de espectro/SSID/MAC, download automático do `.json` e exibição imediata dos chips de resumo + lista de pistas automáticas.
+
+### Documentação
+- Atualizados `docs/how-to/wifi-160mhz-mt7915.md` (seção completa de coleta de diagnóstico via Web NOC e CLI), `docs/reference/api-http-endpoints.md` (`POST /api/wifi/diagnostic` e `master_led` em `POST /api/suites/switch`) e `README.md`.
+
+---
+
 ## 2026-12-25 — Wi-Fi 5 GHz 160 MHz: calibração T4 100% legal com DFS (`PhyChannel` pós-CAC), otimizações MAC (+150 Mbps → 1,35 Gbps) e persistência pós-reboot de todos os LEDs
 
 ### Melhorado — Wi-Fi 5 GHz 160 MHz (`web/backend/wifi_service.py`, `cli/nx620v_suite.py`, `docs/how-to/wifi-160mhz-mt7915.md`)

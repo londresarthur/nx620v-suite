@@ -98,6 +98,35 @@ python cli/nx620v_suite.py wifi-160 --revert
 
 ---
 
+## Coletando Diagnóstico Wi-Fi 5 GHz / 160 MHz (1 clique, pronto para envio)
+
+Se o desempenho em 160 MHz ficar abaixo do esperado em outra unidade ou ambiente (ex.: travado em 500–700 Mbps, PER elevado ou queda para 1 stream), a suíte possui um **coletor somente leitura em RAM** que gera um único arquivo `nx620v_wifi_diag_<timestamp>.json` contendo tudo o que é necessário para diagnóstico remoto profundo:
+
+- **Sistema & EEPROM RF**: versão de firmware, `uptime`, CPU/governor, HWNAT, estado do `tmpfs`, MD5 da EEPROM, flag `T4`, log/status do script 160 MHz, registradores-chave (`0x52`, `0x62`, `0x190`, `0x196..0x198`), tabelas de backoff/potência base (`0x2a0..0x30a`, `0x34a..0x376` — pulando MACs `0x04..0x09`) e `mt7915.dbdc.b1.dat` **sanitizado**.
+- **Driver & Kernel**: largura/canal real (`devinfo`), estado DFS (`RDMode`), thresholds MEC de A-MSDU e `dmesg` filtrado (eventos `DfsSwitch`, `Bypass load DPD`, `MtCmdChannelSwitch`, `EDCCA`, `T/RX stream`, `FWCmdTimeout`).
+- **Espectro & Ar**: `SiteSurvey` 5 GHz (redes vizinhas por canal) + contadores `mibinfo` (`ChannelIdleCnt`, `Prim/Sec CCA`, `Prim ED`, `Tx 20/40/80/160MHz Cnt`, `MPDUs/AMPDU`).
+- **Clientes & Carga**: `iwpriv stat` pré/pós (deltas de `TX PER`, `RX PER` e CPU%), `stainfo` (RSSI por cadeia, BW, MCS, GI, taxa PHY), `amsduinfo`, `bainfo` e `wtbl` dos clientes ativos — com **pistas automáticas (`auto_hints`)** já calculadas.
+- **Privacidade garantida**: todas as chaves de senha/PSK (`WPAPSK*`, `Key*Str`, `Radius*`, `PMK*`, `Pass*`, `Secret*`, `Pin*`) são **sempre removidas (`***REDACTED***`) automaticamente**. Há também opções para mascarar SSIDs e endereços MAC.
+
+### Pela interface Web NOC
+1. Abra a aba **Wi-Fi 6** e clique em **`Diagnóstico Wi-Fi (.json)`** no topo da página.
+2. Escolha **Snapshot rápido (~6 s)** ou **Captura sob carga (5 s / 10 s)** (nesse modo, clique no botão e inicie seu Speedtest / OpenSpeedTest durante a janela — ou informe opcionalmente uma URL HTTP local de carga).
+3. Clique em **`Coletar e Baixar .json`**: o navegador baixa o arquivo pronto para envio e exibe as **pistas automáticas** diretamente no diálogo.
+
+### Pela CLI (`cli/nx620v_suite.py`)
+```powershell
+# Snapshot rápido (~6 s) com espectro 5 GHz e todas as senhas removidas
+python cli/nx620v_suite.py wifi-diag
+
+# Captura sob carga durante 5 s (inicie seu Speedtest junto) + nota de distância
+python cli/nx620v_suite.py wifi-diag --load-secs 5 --note "Quarto 8m · OpenSpeedTest"
+
+# Captura sob carga gerando 4 fluxos HTTP locais + ocultando SSID e MAC
+python cli/nx620v_suite.py wifi-diag --load-secs 5 --load-url http://192.168.1.50:3000/downloading --redact-ssid --redact-mac
+```
+
+---
+
 ## Aplicando manualmente pelo terminal root (100% RAM)
 
 ```sh

@@ -526,6 +526,15 @@ class WifiSsidUpdateReq(BaseModel):
     isolation: Optional[bool] = None
 
 
+class WifiDiagReq(BaseModel):
+    load_secs: int = 0
+    include_survey: bool = True
+    redact_ssid: bool = False
+    redact_mac: bool = False
+    load_url: str = ""
+    client_note: str = ""
+
+
 class CpuGovReq(BaseModel):
     governor: str
 
@@ -966,6 +975,22 @@ async def wifi_update_ssid(req: WifiSsidUpdateReq):
             req.mode_enabled,
             req.hidden,
             req.isolation,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/wifi/diagnostic", dependencies=[Depends(check_pin)])
+async def wifi_diagnostic(req: WifiDiagReq):
+    try:
+        return await asyncio.to_thread(
+            wifi_svc.collect_wifi_diagnostic,
+            req.load_secs,
+            req.include_survey,
+            req.redact_ssid,
+            req.redact_mac,
+            req.load_url,
+            req.client_note,
         )
     except ValueError as e:
         raise HTTPException(400, str(e))

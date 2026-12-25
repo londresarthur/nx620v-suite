@@ -53,6 +53,7 @@ O servidor FastAPI (`web/run.py`) escuta por padrão em `http://127.0.0.1:8620` 
 | `POST /api/wifi/force-160` | Ativa 160 MHz no `rai0` com receita **BASE 2** em RAM (`calibrate_base2=true`, `force_reprime=false`: primer `T4` + `0x197=0x00` + `0x52=0x96` + `DisableCalFree=1`) e liga o auto-reenforço (`wifi_160_enforce`). |
 | `POST /api/wifi/revert-160-ram` | Desliga o Guard 160M, desmonta o `tmpfs` de `/var/run/misc/misc_ro`, zera `DisableCalFree` e recarrega `rai0` com a EEPROM original da flash. |
 | `POST /api/wifi/guard-160` | Liga ou desliga o watchdog de auto-reenforço 160 MHz (`enabled`, `channel`, reaplicando `T4` + `BASE 2` após reboot). |
+| `POST /api/wifi/diagnostic` | Coleta pacote JSON sanitizado (100% somente leitura, senhas/PSK sempre mascaradas) com EEPROM RF, `.dat`, `devinfo`, `RDMode`, `SiteSurvey`, `mibinfo`, `stat` pré/pós, `stainfo`, `amsduinfo`, `bainfo`, `wtbl`, `dmesg` filtrado e `auto_hints` (`load_secs` 0–15, `include_survey`, `redact_ssid`, `redact_mac`, `load_url`, `client_note`). |
 | `GET /api/fan/status` / `POST /api/fan/config` | Estado atual e troca de modo (`manual` 0–3, `curve` com histerese, `factory`). |
 
 ## Suítes de Sistema, Rede, Hardware, Comms e Engenharia
@@ -62,7 +63,7 @@ O servidor FastAPI (`web/run.py`) escuta por padrão em `http://127.0.0.1:8620` 
 | `GET /api/suites/overview` | CPUFreq, Conntrack, Antena GPIOs, WAN cfg, Ethernet speeds, RTL8367S, HWNAT, Storage, MTD A/B, ARP/DHCP, rotas e daemons. |
 | `POST /api/suites/cpu-governor` | Troca governor da CPU (`performance`, `schedutil`, `ondemand`, `powersave`). |
 | `POST /api/suites/hwnat` | Habilita/desabilita Hardware NAT (`/proc/hnat/disabling_hwnat`). |
-| `POST /api/suites/switch` | Controla `hw_led` e `port_mirror` no RTL8367S. |
+| `POST /api/suites/switch` | Controla `hw_led`, `port_mirror` (RTL8367S) e `master_led` (`/proc/tp_led_switch` + `/sys/class/leds/*`, persistido no boot). |
 | `POST /api/suites/wan-cfg` | Atualiza `DEV2_LTE_WAN_CFG` (`antennaType`, `dataSwitchStatus`, `roamingEnabled`, `imsSwitch`, `NATEnabled`, `bridgeModeSwitch`). |
 | `GET/POST /api/suites/pdn` / `POST /api/suites/cemode` | Status RRC/PDN (`+CSCON`, `+CEMODE`, `+CGDCONT`, `+CGACT`, `+CGPADDR`) e start/stop PDN. |
 | `POST /api/suites/cli` | Launcher de engenharia para `mipc_wan_cli`, `mobile_cli`, `ubus`, `iwpriv`, `hwnat`, `ethtool`, `tc`, `iptables`, `thermal_intf`, `nvram_test` e `shell` (sem bloqueios artificiais). |

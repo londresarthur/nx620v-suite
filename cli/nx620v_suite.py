@@ -11,13 +11,19 @@ Zero dependências externas (100% biblioteca padrão Python + OpenSSH do sistema
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+from datetime import datetime, timezone
 import getpass
 import json
 import os
+import re
 import sys
 import time
+import urllib.parse
+import urllib.request
+import uuid
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from modem_at import E5GOPT_CODES, RAT_CODES, CellEntry, ModemATError, RG500LModem
 from rf_calc import (
@@ -474,6 +480,519 @@ set_status "DONE" "ch=$TARGET_CH"
     print("Use `python cli/nx620v_suite.py wifi-160 --status` após a reconexão para confirmar.")
 
 
+_DIAG_SECRET_RE = re.compile(r"(psk|pass|key\d*str|secret|pin|token|radius|pmk|wep|defaultkey)", re.I)
+_DIAG_MAC_RE = re.compile(r"\b([0-9a-fA-F]{2}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}):[0-9a-fA-F]{2}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\b")
+
+
+def _diag_mask_mac(s: str) -> str:
+    return _DIAG_MAC_RE.sub(r"\1:**:**:**", s or "")
+
+
+def _diag_mask_ssid(s: str) -> str:
+    t = (s or "").strip()
+    return "***" if len(t) <= 2 else f"{t[:2]}***({len(t)})"
+
+
+def _diag_sanitize_dat(raw: str, redact_ssid: bool = False) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for ln in (raw or "").splitlines():
+        line = ln.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = [p.strip() for p in line.split("=", 1)]
+        if _DIAG_SECRET_RE.search(k):
+            out[k] = "***REDACTED***" if v else ""
+        elif redact_ssid and re.match(r"^SSID\d*$", k, re.I):
+            out[k] = _diag_mask_ssid(v) if v else ""
+        else:
+            out[k] = v
+    return out
+
+
+def _diag_parse_e2p(raw: str) -> Dict[str, str]:
+    return {m.group(1).lower(): m.group(2).lower() for m in re.finditer(r"\[(0x[0-9a-fA-F]+)\]\s*:\s*(0x[0-9a-fA-F]+)", raw or "")}
+
+
+def _diag_parse_stat(raw: str) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for ln in (raw or "").splitlines():
+        if "CurrentTemperature" in ln:
+            m = re.search(r"=\s*(-?\d+)", ln)
+            if m:
+                out["temp_c"] = int(m.group(1))
+        elif "Tx success" in ln:
+            m = re.search(r"=\s*(\d+)", ln)
+            if m:
+                out["tx_success"] = int(m.group(1))
+        elif "Tx fail count" in ln:
+            m = re.search(r"=\s*(\d+)(?:.*?PER=([0-9.]+)%)?", ln)
+            if m:
+                out["tx_fail"] = int(m.group(1))
+                if m.group(2) is not None:
+                    out["tx_per_pct"] = float(m.group(2))
+        elif "Rx success" in ln:
+            m = re.search(r"=\s*(\d+)", ln)
+            if m:
+                out["rx_success"] = int(m.group(1))
+        elif "Rx with CRC" in ln:
+            m = re.search(r"=\s*(\d+)(?:.*?PER=([0-9.]+)%)?", ln)
+            if m:
+                out["rx_crc"] = int(m.group(1))
+                if m.group(2) is not None:
+                    out["rx_per_pct"] = float(m.group(2))
+        elif "Channel Utilization" in ln:
+            m = re.search(r"=\s*(\d+)", ln)
+            if m:
+                out["channel_util_pct"] = int(m.group(1))
+    return out
+
+
+def _diag_parse_devinfo(raw: str) -> Dict[str, Any]:
+    lines = (raw or "").splitlines()
+    start_idx = -1
+    for i, ln in enumerate(lines):
+        if "wdev(0)" in ln or ("5GHz band" in ln and "wdev(" not in ln):
+            start_idx = i
+    out: Dict[str, Any] = {"bw": None, "bw_raw": None, "channel": None, "cen_ch": None, "vht_bw": None, "is_160mhz": False}
+    if start_idx < 0:
+        return out
+    for ln in lines[start_idx + 1 :]:
+        if re.search(r"\bwdev\([1-9]\)", ln):
+            break
+        m = re.search(r"\b(?:ch|channel)\s*:\s*(\d+)", ln)
+        if m and out["channel"] is None:
+            out["channel"] = int(m.group(1))
+        m = re.search(r"\bcen_ch1?\s*:\s*(\d+)", ln)
+        if m and out["cen_ch"] is None:
+            out["cen_ch"] = int(m.group(1))
+        m = re.search(r"\bvht_bw\s*:\s*\((\d+)", ln)
+        if m:
+            out["vht_bw"] = int(m.group(1))
+        m = re.search(r"\bbw\s*:\s*([0-9/A-Za-z+]+)", ln)
+        if m:
+            bwr = m.group(1).strip()
+            out["bw_raw"] = bwr
+            for tag in ("160", "80", "40", "20"):
+                if tag in bwr:
+                    out["bw"] = f"{tag}MHz"
+                    out["is_160mhz"] = tag == "160"
+                    break
+    return out
+
+
+def _diag_parse_stainfo(raw: str, redact_mac: bool = False) -> List[Dict[str, Any]]:
+    clients: List[Dict[str, Any]] = []
+    pat = re.compile(
+        r"([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})\s+\S+\s+(\d+)\s+(\d+)\s+\d+\s+\d+\s+\d+\s+\d+\s+"
+        r"(-?\d+/-?\d+(?:/-?\d+)*)\s+(\S+)\s+(\d+M/\d+M)\s*(\S+)\s+(\S+)\s+\S+\s+\d+\s+(\d+/\d+)"
+    )
+    for ln in (raw or "").splitlines():
+        m = pat.search(ln)
+        if not m:
+            continue
+        mac = _diag_mask_mac(m.group(1).lower()) if redact_mac else m.group(1).lower()
+        bw_tx, bw_rx = m.group(6).split("/", 1)
+        mcs = m.group(7).split("/", 1)
+        gi = m.group(8).split("/", 1)
+        rates = m.group(9).split("/", 1)
+        clients.append({
+            "mac": mac,
+            "aid": int(m.group(2)),
+            "wcid": int(m.group(3)),
+            "rssi_chains": m.group(4),
+            "phy_mode": m.group(5),
+            "tx_bw": bw_tx,
+            "rx_bw": bw_rx,
+            "tx_mcs": mcs[0],
+            "rx_mcs": mcs[1] if len(mcs) > 1 else "",
+            "tx_gi": gi[0],
+            "rx_gi": gi[1] if len(gi) > 1 else "",
+            "tx_phy_mbps": int(rates[0]) if rates[0].isdigit() else None,
+            "rx_phy_mbps": int(rates[1]) if len(rates) > 1 and rates[1].isdigit() else None,
+        })
+    return clients
+
+
+def _diag_parse_mib(raw: str) -> Dict[str, Any]:
+    text = (raw or "").split("Band 1 MIB Status", 1)[0]
+    res: Dict[str, Any] = {}
+    for k, pat in [
+        ("channel_idle_cnt", r"ChannelIdleCnt\s*=\s*(0x[0-9a-fA-F]+)"),
+        ("cca_nav_tx_time", r"CCA_NAV_Tx_Time\s*=\s*(0x[0-9a-fA-F]+)"),
+        ("rx_mdrdy_cnt", r"Rx_MDRDY_CNT\s*=\s*(0x[0-9a-fA-F]+)"),
+        ("prim_cca_time", r"Prim CCA Time\s*=\s*(0x[0-9a-fA-F]+)"),
+        ("sec_cca_time", r"Sec CCA Time\s*=\s*(0x[0-9a-fA-F]+)"),
+        ("prim_ed_time", r"Prim ED Time\s*=\s*(0x[0-9a-fA-F]+)"),
+        ("tx_20m_cnt", r"Tx 20MHz Cnt\s*=\s*(0x[0-9a-fA-F]+)"),
+        ("tx_40m_cnt", r"Tx 40MHz Cnt\s*=\s*(0x[0-9a-fA-F]+)"),
+        ("tx_80m_cnt", r"Tx 80MHz Cnt\s*=\s*(0x[0-9a-fA-F]+)"),
+        ("tx_160m_cnt", r"Tx 160MHz Cnt\s*=\s*(0x[0-9a-fA-F]+)"),
+        ("ampdu_cnt", r"AMPDU Cnt\s*=\s*(0x[0-9a-fA-F]+)"),
+        ("ampdu_mpdu_cnt", r"AMPDU MPDU Cnt\s*=\s*(0x[0-9a-fA-F]+)"),
+        ("su_tx_ok_mpdu_cnt", r"SU_TX_OK_MPDU_COUNT\s*=\s*(0x[0-9a-fA-F]+)"),
+    ]:
+        m = re.search(pat, text)
+        if m:
+            res[k] = int(m.group(1), 16)
+    if res.get("ampdu_cnt") and res.get("ampdu_mpdu_cnt"):
+        res["mpdus_per_ampdu"] = round(res["ampdu_mpdu_cnt"] / res["ampdu_cnt"], 1)
+    m_per = re.search(r"AMPDU MPDU PER\s*=\s*([0-9.]+)%", text)
+    if m_per:
+        res["ampdu_mpdu_per_pct"] = float(m_per.group(1))
+    return res
+
+
+def _diag_parse_wtbl(raw: str) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, pat in [
+        ("dis_ba256", r"DIS_BA256:(\d+)"),
+        ("tbf_ht", r"TBF:(\d+)"),
+        ("tbf_vht", r"TBF_VHT:(\d+)"),
+        ("tbf_he", r"TBF_HE:(\d+)"),
+        ("ldpc_he", r"LDPC_HE:(\d+)"),
+        ("ba_win_size", r"BA_WIN_SIZE:([0-9/]+)"),
+        ("fcap", r"FCAP:([^\r\n]+)"),
+        ("user_rssi", r"USER_RSSI:(-?\d+)"),
+        ("user_snr", r"USER_SNR:(-?\d+)"),
+        ("hw_amsdu_enable", r"HW AMSDU Enable:(\d+)"),
+        ("hw_amsdu_len", r"HW AMSDU Len:([^\r\n]+)"),
+        ("hw_amsdu_num", r"HW AMSDU Num:([^\r\n]+)"),
+    ]:
+        m = re.search(pat, raw or "")
+        if m:
+            val = m.group(1).strip()
+            out[k] = int(val) if re.fullmatch(r"-?\d+", val) else val
+    rates = re.findall(r"(Rate[1-4]\([^)]+\):[^\r\n]+)", raw or "")
+    if rates:
+        out["rates_1_4"] = [r.strip() for r in rates[:4]]
+    return out
+
+
+def _diag_parse_survey(raw: str, redact_ssid: bool = False, redact_mac: bool = False) -> Dict[str, Any]:
+    pat = re.compile(r"^\s*(\d+)\s+(\d+)\s+(.*?)\s+([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})\s+(\S+)\s+(-?\d+)\s+(\S+)\s+(\S+)")
+    nets: List[Dict[str, Any]] = []
+    ch_counts: Dict[int, int] = {}
+    for ln in (raw or "").splitlines():
+        m = pat.match(ln)
+        if not m:
+            continue
+        ch = int(m.group(2))
+        ssid = m.group(3).strip()
+        bssid = m.group(4).lower()
+        nets.append({
+            "idx": int(m.group(1)),
+            "channel": ch,
+            "ssid": _diag_mask_ssid(ssid) if (redact_ssid and ssid) else ssid,
+            "bssid": _diag_mask_mac(bssid) if redact_mac else bssid,
+            "security": m.group(5),
+            "signal": int(m.group(6)),
+            "mode": m.group(7),
+            "ext_ch": m.group(8),
+        })
+        ch_counts[ch] = ch_counts.get(ch, 0) + 1
+    return {"count": len(nets), "channel_counts": ch_counts, "networks": nets}
+
+
+def _diag_build_hints(bundle: Dict[str, Any]) -> List[str]:
+    hints: List[str] = []
+    se = bundle.get("system_and_eeprom", {})
+    dk = bundle.get("driver_and_kernel", {})
+    cl = bundle.get("clients_and_load", {})
+    dat = se.get("dat_5g_sanitized", {})
+    d5 = dk.get("driver_5g", {})
+    e2p = se.get("e2p_key_regs", {})
+    lw = cl.get("load_window", {})
+    if not d5.get("is_160mhz"):
+        hints.append(f"Rádio 5 GHz NÃO está em 160 MHz (BW atual: {d5.get('bw') or 'desconhecido'}).")
+    if d5.get("is_160mhz") and not se.get("t4_primed"):
+        hints.append("Primer T4 não consta como executado neste boot (/tmp/nx620v_160_t4_primed ausente) — SRAM N9 pode estar descalibrada.")
+    e197 = e2p.get("0x0197", "")
+    if d5.get("is_160mhz") and e197 and not e197.endswith("00"):
+        hints.append(f"eTSSI ainda ativo (e2p 0x0197={e197}) — pode causar oscilação de ganho/PER alto em 160 MHz.")
+    if d5.get("is_160mhz") and dat.get("DisableCalFree") != "1":
+        hints.append(f"DisableCalFree={dat.get('DisableCalFree', 'ausente')} (esperado '1' para manter 0x52=0x96).")
+    if d5.get("is_160mhz") and (
+        dat.get("HT_MpduDensity") != "0"
+        or dat.get("MuOfdmaDlEnable") != "0"
+        or dat.get("MuMimoDlEnable") != "0"
+        or dat.get("TxBurst") != "1"
+    ):
+        hints.append("Otimizações MAC 160 MHz (+150 Mbps: HT_MpduDensity=0, MuOfdmaDl/MuMimoDl=0, TxBurst=1) não estão todas aplicadas.")
+    if dk.get("rd_mode") == 2:
+        hints.append("Rádio está em RD_SILENCE_MODE (CAC DFS de 65s em andamento).")
+    if lw.get("delta_tx_per_pct") is not None and lw["delta_tx_per_pct"] > 5.0:
+        hints.append(f"TX PER elevado sob carga ({lw['delta_tx_per_pct']}%).")
+    for sta in cl.get("sta_clients", []):
+        if d5.get("is_160mhz") and sta.get("tx_bw") and sta["tx_bw"] != "160M":
+            hints.append(f"Cliente {sta.get('mac')} negociando {sta['tx_bw']} em vez de 160M.")
+        if sta.get("tx_mcs", "").startswith("1S-"):
+            hints.append(f"Cliente {sta.get('mac')} em 1 stream ({sta['tx_mcs']}) — sinal fraco ou degradação RF.")
+    ch = d5.get("channel")
+    sv = bundle.get("spectrum_and_mib", {}).get("site_survey_5g", {})
+    if ch and isinstance(sv, dict) and sv.get("networks"):
+        same_ch = [
+            n for n in sv["networks"]
+            if n.get("channel") == ch and (int(n.get("signal", 0)) >= 25 if int(n.get("signal", 0)) >= 0 else int(n.get("signal", -100)) > -75)
+        ]
+        if same_ch:
+            hints.append(f"Há {len(same_ch)} rede(s) vizinha(s) forte(s) no canal primário CH {ch} — testar CH 48 ou CH 100 pode ganhar +100 Mbps.")
+    if not hints:
+        hints.append("Configuração 160 MHz, calibração e telemetria dentro do esperado.")
+    return hints
+
+
+def cmd_wifi_diag(
+    modem: RG500LModem,
+    output: Optional[str] = None,
+    load_secs: int = 0,
+    include_survey: bool = True,
+    redact_ssid: bool = False,
+    redact_mac: bool = False,
+    load_url: str = "",
+    note: str = "",
+) -> Path:
+    """Coleta pacote JSON sanitizado (sem senhas/PSK) de diagnóstico Wi-Fi 5 GHz / 160 MHz."""
+    secs = max(0, min(15, int(load_secs or 0)))
+    clean_url = (load_url or "").strip()
+    if clean_url:
+        p_url = urllib.parse.urlparse(clean_url)
+        if p_url.scheme not in ("http", "https") or not p_url.netloc:
+            raise ValueError("load_url inválida: informe uma URL http:// ou https:// válida.")
+
+    ts_utc = datetime.now(timezone.utc)
+    default_name = f"nx620v_wifi_diag_{ts_utc.strftime('%Y%m%d_%H%M%S')}.json"
+    out_path = Path(output) if output else Path(default_name)
+    errors: Dict[str, str] = {}
+
+    def _dmesg_mark(cmd: str, tail_n: int = 350, wait_s: float = 0.25) -> str:
+        mark = f"NXDIAG_{uuid.uuid4().hex[:6]}"
+        raw = modem.run_shell(
+            [f'echo "{mark}" > /dev/kmsg 2>/dev/null || true; {cmd}; sleep {wait_s:.2f}; dmesg | tail -n {int(tail_n)}'],
+            timeout=14.0,
+        )
+        return raw.rsplit(mark, 1)[-1].strip() if mark in raw else raw.strip()
+
+    def _cpu_jiffies() -> List[int]:
+        try:
+            parts = modem.run_shell(["head -n 1 /proc/stat 2>/dev/null"], timeout=6.0).strip().split()
+            return [int(x) for x in parts[1:8] if x.isdigit()] if parts and parts[0] == "cpu" else []
+        except Exception:
+            return []
+
+    print("Coletando diagnóstico Wi-Fi 5 GHz / 160 MHz (somente leitura em RAM, senhas/PSK removidas)...")
+    sys_cmd = (
+        'echo "__D_VER__"; cat /etc/platform_ver 2>/dev/null; '
+        'echo "__D_VEND__"; cat /etc/vendor_info 2>/dev/null; '
+        'echo "__D_UP__"; cat /proc/uptime 2>/dev/null; '
+        'echo "__D_CPU__"; '
+        'echo "CUR=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null)"; '
+        'echo "GOV=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)"; '
+        'echo "__D_HNAT__"; cat /proc/hnat/disabling_hwnat 2>/dev/null; '
+        'echo "__D_MNT__"; mount 2>/dev/null | grep -E "misc_ro|Wireless"; '
+        'echo "__D_MD5__"; md5sum /var/run/misc/misc_ro/0x01A40000 /tmp/nx620v_misc_ro_orig/0x01A40000 2>/dev/null || true; '
+        'echo "T4_PRIMED=$([ -f /tmp/nx620v_160_t4_primed ] && echo 1 || echo 0)"; '
+        'echo "__D_STAT160__"; cat /tmp/nx620v_160.status 2>/dev/null || true; '
+        'echo "__D_LOG160__"; tail -n 120 /tmp/nx620v_160.log 2>/dev/null || true; '
+        'echo "__D_E2P_KEY__"; '
+        'for off in 52 62 190 196 197 198; do /usr/sbin/iwpriv rai0 e2p $off 2>/dev/null | grep -i "0x"; done; '
+        'echo "__D_E2P_DELTA__"; '
+        'for off in 2a0 2a2 2a4 2a6 2a8 2aa 2ac 2ae 2b0 2b2 2b4 2b6 2b8 2ba 2bc 2be '
+        '2c0 2c2 2c4 2c6 2c8 2ca 2cc 2ce 2d0 2d2 2d4 2d6 2d8 2da 2dc 2de '
+        '2e0 2e2 2e4 2e6 2e8 2ea 2ec 2ee 2f0 2f2 2f4 2f6 2f8 2fa 2fc 2fe 300 302 304 306 308 30a '
+        '34a 34c 34e 350 352 354 356 358 35a 35c 35e 360 362 364 366 368 36a 36c 36e 370 372 374 376; do '
+        '/usr/sbin/iwpriv rai0 e2p $off 2>/dev/null | grep -i "0x"; done; '
+        'echo "__D_DAT__"; cat /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat 2>/dev/null || true; '
+        'echo "__D_DMESG__"; '
+        'dmesg 2>/dev/null | grep -iE "DfsSwitch|Bypass load DPD|MtCmdChannelSwitch|EDCCAInit|Phy_DectectPkt|T/RX stream|DfsCac|RDMode|FWCmdTimeout|assert|Error BandwWidth" | tail -n 120; '
+        'echo "__D_END__"'
+    )
+    raw_sys = modem.run_shell([sys_cmd], timeout=25.0)
+
+    def _sec(tag: str) -> str:
+        m = re.search(rf"__D_{tag}__\s*(.*?)(?=__D_[A-Z0-9_]+__|$)", raw_sys, re.S)
+        return m.group(1).strip() if m else ""
+
+    dat_sanitized = _diag_sanitize_dat(_sec("DAT"), redact_ssid=redact_ssid)
+    e2p_key = _diag_parse_e2p(_sec("E2P_KEY"))
+    e2p_rf = _diag_parse_e2p(_sec("E2P_DELTA"))
+    cpu_raw = _sec("CPU")
+    m_freq = re.search(r"^CUR=(\d+)", cpu_raw, re.M)
+    m_gov = re.search(r"^GOV=(\S+)", cpu_raw, re.M)
+    up_parts = _sec("UP").split()
+    uptime_sec = int(float(up_parts[0])) if up_parts and re.match(r"^\d+(?:\.\d+)?$", up_parts[0]) else None
+
+    devinfo_raw = _dmesg_mark("/usr/sbin/iwpriv rai0 show devinfo >/dev/null 2>&1", tail_n=450)
+    driver_5g = _diag_parse_devinfo(devinfo_raw)
+    rdmode_raw = _dmesg_mark("/usr/sbin/iwpriv rai0 set ShowDfsRDMode=1 >/dev/null 2>&1", tail_n=120)
+    m_rd = re.search(r"RDMode\[0\]=(\d+)|RDMode:\s*(\d+)", rdmode_raw)
+    rd_mode = int(m_rd.group(1) or m_rd.group(2)) if m_rd else None
+    mec_raw = _dmesg_mark("/usr/sbin/iwpriv rai0 set mec_ctrl=0-2 >/dev/null 2>&1", tail_n=120)
+    mec_lines = [ln for ln in mec_raw.splitlines() if any(k in ln for k in ("MEC Ctrl", "PHY Rate", "BA 64", "BA 256", "Num", "1.7K", "3.3K", "4.8K", "6.3K"))]
+
+    survey_data: Dict[str, Any] = {"skipped": not include_survey}
+    if include_survey:
+        try:
+            sv_raw = modem.run_shell(["/usr/sbin/iwpriv rai0 set SiteSurvey=1 2>&1; sleep 3; /usr/sbin/iwpriv rai0 get_site_survey 2>&1"], timeout=18.0)
+            survey_data = _diag_parse_survey(sv_raw, redact_ssid=redact_ssid, redact_mac=redact_mac)
+        except Exception as exc:
+            errors["site_survey"] = str(exc)
+            survey_data = {"error": str(exc)}
+
+    mib_raw = _dmesg_mark("/usr/sbin/iwpriv rai0 show mibinfo >/dev/null 2>&1", tail_n=220)
+    mib_parsed = _diag_parse_mib(mib_raw)
+
+    stat_pre = _diag_parse_stat(modem.run_shell(["/usr/sbin/iwpriv rai0 stat 2>&1"], timeout=8.0))
+    cpu_pre = _cpu_jiffies()
+    http_res: Optional[Dict[str, Any]] = None
+    if secs > 0 and clean_url:
+        print(f"Executando rajada HTTP ({secs}s, 4 fluxos) contra {urllib.parse.urlparse(clean_url).netloc}...")
+        stop_at = time.perf_counter() + float(secs)
+        t0 = time.perf_counter()
+
+        def _worker() -> tuple[int, str]:
+            tot, err = 0, ""
+            while time.perf_counter() < stop_at:
+                try:
+                    req = urllib.request.Request(clean_url, headers={"User-Agent": "nx620v-suite-diag/1.0"})
+                    with urllib.request.urlopen(req, timeout=max(4.0, float(secs))) as resp:
+                        while time.perf_counter() < stop_at:
+                            chunk = resp.read(131072)
+                            if not chunk:
+                                break
+                            tot += len(chunk)
+                except Exception as exc:
+                    err = str(exc)
+                    break
+            return tot, err
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            futs = [ex.submit(_worker) for _ in range(4)]
+            time.sleep(max(0.5, secs / 2.0))
+            stainfo_raw = _dmesg_mark("/usr/sbin/iwpriv rai0 show stainfo >/dev/null 2>&1", tail_n=160, wait_s=0.2)
+            results = [f.result() for f in futs]
+        elapsed = max(0.01, time.perf_counter() - t0)
+        tot_b = sum(r[0] for r in results)
+        http_res = {
+            "url_host": urllib.parse.urlparse(clean_url).netloc,
+            "streams": 4,
+            "elapsed_sec": round(elapsed, 2),
+            "bytes": tot_b,
+            "mbps": round(tot_b * 8.0 / (elapsed * 1e6), 1),
+            "errors": [r[1] for r in results if r[1]][:4],
+        }
+    elif secs > 0:
+        print(f"Janela de observação ativa ({secs}s) — rode seu Speedtest/OpenSpeedTest agora...")
+        half = max(0.5, secs / 2.0)
+        time.sleep(half)
+        stainfo_raw = _dmesg_mark("/usr/sbin/iwpriv rai0 show stainfo >/dev/null 2>&1", tail_n=160, wait_s=0.2)
+        time.sleep(max(0.5, secs - half))
+    else:
+        stainfo_raw = _dmesg_mark("/usr/sbin/iwpriv rai0 show stainfo >/dev/null 2>&1", tail_n=160, wait_s=0.2)
+
+    stat_post = _diag_parse_stat(modem.run_shell(["/usr/sbin/iwpriv rai0 stat 2>&1"], timeout=8.0))
+    cpu_post = _cpu_jiffies()
+
+    sta_clients = _diag_parse_stainfo(stainfo_raw, redact_mac=redact_mac)
+    amsdu_raw = _dmesg_mark("/usr/sbin/iwpriv rai0 show amsduinfo >/dev/null 2>&1", tail_n=120)
+    bainfo_raw = _dmesg_mark("/usr/sbin/iwpriv rai0 show bainfo >/dev/null 2>&1", tail_n=160)
+    amsdu_parsed = {
+        f"msdu_{m.group(1)}": {"count": int(m.group(2), 16), "pct": int(m.group(3))}
+        for m in re.finditer(r"AMSDU pack count of (\d+) MSDU in TXD:\s*(0x[0-9a-fA-F]+)\s*\((\d+)%\)", amsdu_raw or "")
+    }
+
+    wcids = [c["wcid"] for c in sta_clients if isinstance(c.get("wcid"), int) and c["wcid"] > 0][:3] or [1]
+    wtbl_entries: Dict[str, Any] = {}
+    for wcid in wcids:
+        try:
+            wtbl_entries[str(wcid)] = _diag_parse_wtbl(_dmesg_mark(f"/usr/sbin/iwpriv rai0 show wtbl={wcid} >/dev/null 2>&1", tail_n=220))
+        except Exception as exc:
+            errors[f"wtbl_{wcid}"] = str(exc)
+
+    d_tx_ok = max(0, (stat_post.get("tx_success") or 0) - (stat_pre.get("tx_success") or 0))
+    d_tx_fail = max(0, (stat_post.get("tx_fail") or 0) - (stat_pre.get("tx_fail") or 0))
+    d_rx_ok = max(0, (stat_post.get("rx_success") or 0) - (stat_pre.get("rx_success") or 0))
+    d_rx_crc = max(0, (stat_post.get("rx_crc") or 0) - (stat_pre.get("rx_crc") or 0))
+    d_tx_per = round(100.0 * d_tx_fail / (d_tx_ok + d_tx_fail), 2) if (d_tx_ok + d_tx_fail) > 0 else None
+    d_rx_per = round(100.0 * d_rx_crc / (d_rx_ok + d_rx_crc), 2) if (d_rx_ok + d_rx_crc) > 0 else None
+    cpu_busy = None
+    if len(cpu_pre) >= 4 and len(cpu_post) >= 4 and (sum(cpu_post) - sum(cpu_pre)) > 0:
+        dt = sum(cpu_post) - sum(cpu_pre)
+        cpu_busy = round(100.0 * (dt - (cpu_post[3] - cpu_pre[3])) / dt, 1)
+
+    bundle: Dict[str, Any] = {
+        "schema_version": 1,
+        "generated_at_utc": ts_utc.isoformat(),
+        "filename": out_path.name,
+        "privacy": {"secrets_redacted": True, "ssid_redacted": bool(redact_ssid), "mac_redacted": bool(redact_mac)},
+        "client_note": (note or "").strip()[:500],
+        "system_and_eeprom": {
+            "platform_ver": _sec("VER"),
+            "vendor_info": _sec("VEND"),
+            "uptime_sec": uptime_sec,
+            "cpu_mhz": round(int(m_freq.group(1)) / 1000) if m_freq else None,
+            "cpu_governor": m_gov.group(1) if m_gov else None,
+            "hwnat_raw": _sec("HNAT"),
+            "misc_ro_mount": _sec("MNT"),
+            "eeprom_md5": _sec("MD5"),
+            "t4_primed": "T4_PRIMED=1" in _sec("MD5"),
+            "script_status_160": _sec("STAT160"),
+            "script_log_160_tail": _sec("LOG160").splitlines()[-60:],
+            "e2p_key_regs": e2p_key,
+            "e2p_rf_tables": e2p_rf,
+            "dat_5g_sanitized": dat_sanitized,
+        },
+        "driver_and_kernel": {
+            "driver_5g": driver_5g,
+            "rd_mode": rd_mode,
+            "mec_amsdu_thresholds": mec_lines,
+            "dmesg_filtered": _sec("DMESG").splitlines(),
+        },
+        "spectrum_and_mib": {"site_survey_5g": survey_data, "mib_band0": mib_parsed},
+        "clients_and_load": {
+            "stat_post": stat_post,
+            "load_window": {
+                "duration_secs": secs,
+                "mode": "http_burst" if (secs > 0 and clean_url) else ("passive_window" if secs > 0 else "instant_snapshot"),
+                "delta_tx_ok": d_tx_ok,
+                "delta_tx_fail": d_tx_fail,
+                "delta_tx_per_pct": d_tx_per,
+                "delta_rx_ok": d_rx_ok,
+                "delta_rx_crc": d_rx_crc,
+                "delta_rx_per_pct": d_rx_per,
+                "cpu_busy_pct": cpu_busy,
+                "bytes_per_mpdu": round(http_res["bytes"] / d_tx_ok, 1) if (http_res and http_res.get("bytes", 0) > 0 and d_tx_ok > 0) else None,
+                "http_load": http_res,
+            },
+            "sta_clients": sta_clients,
+            "amsdu_counters": amsdu_parsed,
+            "wtbl": wtbl_entries,
+            "bainfo_lines": [
+                _diag_mask_mac(ln) if redact_mac else ln
+                for ln in bainfo_raw.splitlines()
+                if any(k in ln for k in ("Aid =", "BAWinSize", "Originator", "Recipient", "drop("))
+            ][:40],
+        },
+        "errors": errors,
+    }
+    bundle["auto_hints"] = _diag_build_hints(bundle)
+
+    out_path.write_text(json.dumps(bundle, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"\nDiagnóstico salvo em: {out_path.resolve()}")
+    print(
+        f"  Rádio 5 GHz : {driver_5g.get('bw') or '-'} · CH {driver_5g.get('channel') or '-'} (cen {driver_5g.get('cen_ch') or '-'}) · "
+        f"T4={'SIM' if bundle['system_and_eeprom']['t4_primed'] else 'NÃO'} · "
+        f"e2p 0x52={e2p_key.get('0x0052', '-')} 0x190={e2p_key.get('0x0190', '-')} 0x197={e2p_key.get('0x0197', '-')}"
+    )
+    print(
+        f"  Telemetria  : {stat_post.get('temp_c', '-')}°C · TX PER={stat_post.get('tx_per_pct', '-')}% · "
+        f"Clientes={len(sta_clients)}" + (f" · Carga={http_res['mbps']} Mbps" if http_res else "")
+    )
+    print("  Pistas automáticas:")
+    for h in bundle["auto_hints"]:
+        print(f"    - {h}")
+    return out_path
+
+
 def interactive_menu(args: argparse.Namespace) -> None:
     host, admin_pass = resolve_creds(args, need_admin=True)
     api, modem = build_clients(host, admin_pass, use_api=True)
@@ -644,6 +1163,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_w160.add_argument("--revert", action="store_true", help="Desmonta tmpfs e restaura 5 GHz stock (80 MHz)")
     p_w160.add_argument("--status", action="store_true", help="Exibe estado atual da EEPROM RAM, T4 e PER do rai0")
 
+    p_wd = sub.add_parser("wifi-diag", help="Exporta pacote JSON sanitizado (sem senhas/PSK) de diagnóstico Wi-Fi 5 GHz / 160 MHz")
+    p_wd.add_argument("-o", "--output", default=None, help="Arquivo .json de saída (padrão: nx620v_wifi_diag_<timestamp>.json)")
+    p_wd.add_argument("--load-secs", type=int, default=0, help="Janela de observação sob carga em segundos (0-15; ex.: 5 durante um Speedtest)")
+    p_wd.add_argument("--load-url", default="", help="URL HTTP/HTTPS opcional para gerar tráfego local durante --load-secs (4 fluxos)")
+    p_wd.add_argument("--no-survey", action="store_true", help="Pula scanner de espectro 5 GHz (SiteSurvey)")
+    p_wd.add_argument("--redact-ssid", action="store_true", help="Mascara nomes de rede (SSID)")
+    p_wd.add_argument("--redact-mac", action="store_true", help="Mascara endereços MAC dos clientes e vizinhos")
+    p_wd.add_argument("--note", default="", help="Observação opcional (ex.: 'Perto 1m', 'Quarto 8m')")
+
     return p
 
 
@@ -735,6 +1263,17 @@ def main() -> int:
             reprime=args.reprime,
             revert=args.revert,
             status_only=args.status,
+        )
+    elif args.command == "wifi-diag":
+        cmd_wifi_diag(
+            modem,
+            output=args.output,
+            load_secs=args.load_secs,
+            include_survey=not args.no_survey,
+            redact_ssid=args.redact_ssid,
+            redact_mac=args.redact_mac,
+            load_url=args.load_url,
+            note=args.note,
         )
 
     return 0
