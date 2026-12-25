@@ -175,7 +175,7 @@ const en = {
     dfs: 'DFS 11h',
     atf: 'ATF',
     liveTxp: 'Live TxP',
-    setLive: 'Set',
+    setLive: 'Set TxP',
     saveRadio: 'Save',
     savingRadio: 'Saving…',
     calibrating160: 'Calibrating 160 MHz…',

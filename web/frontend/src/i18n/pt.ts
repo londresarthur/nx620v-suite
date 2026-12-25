@@ -177,7 +177,7 @@ const pt: TranslationSchema = {
     dfs: 'DFS 11h',
     atf: 'ATF',
     liveTxp: 'TxP Live',
-    setLive: 'Aplicar',
+    setLive: 'Aplicar TxP',
     saveRadio: 'Salvar',
     savingRadio: 'Salvando…',
     calibrating160: 'Calibrando 160 MHz…',

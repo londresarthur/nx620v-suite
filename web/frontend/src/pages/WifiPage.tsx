@@ -6,6 +6,7 @@ import {
   CardContent,
   CardHeader,
   Chip,
+  Divider,
   FormControl,
   FormControlLabel,
   Grid2 as Grid,
@@ -642,18 +643,24 @@ export const WifiPage: React.FC = () => {
                 </Grid>
               </Grid>
 
-              <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2} alignItems="center" justifyContent="space-between">
-                <Stack direction="row" spacing={1.5} alignItems="center" sx={{ flex: 1, width: '100%' }}>
-                  <Typography variant="caption" sx={{ whiteSpace: 'nowrap' }}>
-                    {t('wifi.liveTxp')}: {txpLive2}%
-                  </Typography>
-                  <Slider size="small" min={1} max={100} value={txpLive2} onChange={(_e, v) => setTxpLive2(v as number)} />
-                  <Button size="small" variant="outlined" onClick={() => runIwpriv('ra0', 'TxPower', String(txpLive2))}>
-                    {t('wifi.setLive')}
-                  </Button>
-                </Stack>
+              <Box sx={{ display: 'flex', justifyContent: 'flex-end' }}>
                 <Button size="small" variant="contained" disabled={savingRadio} onClick={() => saveRadio('ra0')}>
                   {savingRadio ? t('wifi.savingRadio') : t('wifi.saveRadio')}
+                </Button>
+              </Box>
+              <Divider sx={{ my: 1.5 }} />
+              <Stack direction="row" spacing={1.5} alignItems="center">
+                <Typography variant="caption" sx={{ whiteSpace: 'nowrap' }}>
+                  {t('wifi.liveTxp')}: {txpLive2}%
+                </Typography>
+                <Slider size="small" min={1} max={100} value={txpLive2} onChange={(_e, v) => setTxpLive2(v as number)} />
+                <Button
+                  size="small"
+                  variant="outlined"
+                  sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                  onClick={() => runIwpriv('ra0', 'TxPower', String(txpLive2))}
+                >
+                  {t('wifi.setLive')}
                 </Button>
               </Stack>
             </CardContent>
@@ -861,18 +868,24 @@ export const WifiPage: React.FC = () => {
                 </Grid>
               </Grid>
 
-              <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5} alignItems="center" justifyContent="space-between">
-                <Stack direction="row" spacing={1.5} alignItems="center" sx={{ flex: 1, width: '100%' }}>
-                  <Typography variant="caption" sx={{ whiteSpace: 'nowrap' }}>
-                    {t('wifi.liveTxp')}: {txpLive5}%
-                  </Typography>
-                  <Slider size="small" min={1} max={100} value={txpLive5} onChange={(_e, v) => setTxpLive5(v as number)} />
-                  <Button size="small" variant="outlined" onClick={() => runIwpriv('rai0', 'TxPower', String(txpLive5))}>
-                    {t('wifi.setLive')}
-                  </Button>
-                </Stack>
+              <Box sx={{ display: 'flex', justifyContent: 'flex-end' }}>
                 <Button size="small" variant="contained" disabled={savingRadio} onClick={() => saveRadio('rai0')}>
                   {savingRadio ? t('wifi.savingRadio') : t('wifi.saveRadio')}
+                </Button>
+              </Box>
+              <Divider sx={{ my: 1.5 }} />
+              <Stack direction="row" spacing={1.5} alignItems="center">
+                <Typography variant="caption" sx={{ whiteSpace: 'nowrap' }}>
+                  {t('wifi.liveTxp')}: {txpLive5}%
+                </Typography>
+                <Slider size="small" min={1} max={100} value={txpLive5} onChange={(_e, v) => setTxpLive5(v as number)} />
+                <Button
+                  size="small"
+                  variant="outlined"
+                  sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                  onClick={() => runIwpriv('rai0', 'TxPower', String(txpLive5))}
+                >
+                  {t('wifi.setLive')}
                 </Button>
               </Stack>
             </CardContent>
