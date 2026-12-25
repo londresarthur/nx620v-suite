@@ -13,6 +13,7 @@ O firmware original (BBA 3.0) esconde ou limita boa parte do que o hardware entr
 - **Privacidade e bloqueio de atualizações automáticas**: desativa em um clique TR-069/CWMP (`DEV2_MANAGEMENT_SERVER`), checagem e upgrade forçado (`FW_CHECK`, `FW_AUTO_UPGRADE`, `FW_FORCE_UPGRADE`), `DEV2_BULKDATA` e pausa (`SIGSTOP`) os daemons `cwmp`, `obuspa`, `cloud-brd`, `cloud_client`, `cloud_https` e `qoeStatisticsHandler` — salvando snapshot local para reverter tudo com um botão ao lado.
 - **Acesso root e menu completo de engenharia**: terminal root embutido (`xterm.js` + Paramiko, BusyBox `ash` sem PTY), governor de CPU (`500–2000 MHz`), switch Realtek RTL8367S, HWNAT offload, chaveamento de antena interna/externa (`/proc/tp_lte_ant_switch`), sessões PDN/RRC, captura `.pcap` (`tcpdump`), e **autocompletar exaustivo** cobrindo todos os 300+ comandos `AT+CLAC` + `ql_ril_service` + `atcid`, todos os 44 comandos `mipc_wan_cli`, todos os 74 comandos `mobile_cli`, `ubus`, `iwpriv`, `hwnat`, `ethtool`, `tc`, `iptables`, `nvram_test` e `shell` SoC/root (incluindo comandos destrutivos/NVRAM marcados com `[PERIGO]`).
 - **Mapa Anatel Licenciamento**: sincronização local em SQLite das ERBs oficiais por UF ou Brasil inteiro (usando o dataset publicado pelo projeto `amorim/efira`), filtros por operadora/tecnologia/banda/Massive MIMO e estimativa da estação servidora.
+- **Gestão de eSIM (eUICC removível)**: leitura de EID, memória livre e lista de perfis, troca de perfil ativo, edição de apelido e exclusão de perfis desativados direto via `AT+CCHO`/`AT+CGLA`, além de download de perfis (código de ativação ou QR) e envio de avisos à operadora via ponte local com o `lpac` (requer cartão eUICC removível na bandeja do SIM; detalhes em [`docs/explanation/gestao-esim-euicc.md`](docs/explanation/gestao-esim-euicc.md)).
 
 ## Hardware de referência
 
@@ -97,6 +98,7 @@ A documentação completa fica em [`docs/`](docs/index.md), dividida no modelo *
 - **Explicação técnica**:
   - [Arquitetura do NX620v e descobertas de engenharia reversa](docs/explanation/arquitetura-e-engenharia-reversa.md)
   - [Protocolo TR-181 (`/cgi_gdpr?9`) e caminho até o baseband](docs/explanation/protocolo-tr181-e-baseband.md)
+  - [Gestão de eSIM (eUICC) no NX620v](docs/explanation/gestao-esim-euicc.md)
 - **Histórico**: [CHANGELOG.md](CHANGELOG.md)
 
 ## Aviso legal e isenção de responsabilidade
