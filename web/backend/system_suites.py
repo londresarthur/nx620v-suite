@@ -116,18 +116,19 @@ class SystemSuitesService:
             dhcp_clients: List[Dict[str, Any]] = []
             easymesh: Dict[str, Any] = {}
             errors: Dict[str, str] = {}
-            try:
-                wan_cfg = self.api.dm("DEV2_LTE_WAN_CFG", "go", {"stack": "1,0,0,0,0,0"}).get("data", {})
-            except Exception as exc:
-                errors["wan_cfg"] = str(exc)
-            try:
-                dhcp_clients = self.api.dm("DEV2_DHCPV4_SRV_POOL_CLIENT", "gl", {"stack": "0,0,0,0,0,0"}).get("data", [])
-            except Exception as exc:
-                errors["dhcp_clients"] = str(exc)
-            try:
-                easymesh = self.api.dm("DEV2_X_TP_EASYMESH", "go", {"stack": "0,0,0,0,0,0"}).get("data", {})
-            except Exception as exc:
-                errors["easymesh"] = str(exc)
+            with self.api.session():
+                try:
+                    wan_cfg = self.api.dm("DEV2_LTE_WAN_CFG", "go", {"stack": "1,0,0,0,0,0"}).get("data", {})
+                except Exception as exc:
+                    errors["wan_cfg"] = str(exc)
+                try:
+                    dhcp_clients = self.api.dm("DEV2_DHCPV4_SRV_POOL_CLIENT", "gl", {"stack": "0,0,0,0,0,0"}).get("data", [])
+                except Exception as exc:
+                    errors["dhcp_clients"] = str(exc)
+                try:
+                    easymesh = self.api.dm("DEV2_X_TP_EASYMESH", "go", {"stack": "0,0,0,0,0,0"}).get("data", {})
+                except Exception as exc:
+                    errors["easymesh"] = str(exc)
 
             # Leituras rotuladas (evita deslocamento posicional se algum nó faltar) + df -P (sem quebra de linha)
             shell = (
@@ -503,15 +504,16 @@ class SystemSuitesService:
     def _read_privacy_tr181(self) -> tuple[Dict[str, Dict[str, Any]], Dict[str, str]]:
         snap: Dict[str, Dict[str, Any]] = {}
         errs: Dict[str, str] = {}
-        for oid in _PRIVACY_OIDS:
-            try:
-                r = self.api.dm(oid, "go", {"stack": "0,0,0,0,0,0"})
-                if r.get("success") and isinstance(r.get("data"), dict):
-                    snap[oid] = r["data"]
-                else:
-                    errs[oid] = f"errorcode={r.get('errorcode')}"
-            except Exception as exc:
-                errs[oid] = str(exc)
+        with self.api.session():
+            for oid in _PRIVACY_OIDS:
+                try:
+                    r = self.api.dm(oid, "go", {"stack": "0,0,0,0,0,0"})
+                    if r.get("success") and isinstance(r.get("data"), dict):
+                        snap[oid] = r["data"]
+                    else:
+                        errs[oid] = f"errorcode={r.get('errorcode')}"
+                except Exception as exc:
+                    errs[oid] = str(exc)
         return snap, errs
 
     def get_privacy_status(self) -> Dict[str, Any]:
@@ -580,15 +582,16 @@ class SystemSuitesService:
                 ("FW_FORCE_UPGRADE", {"stack": "0,0,0,0,0,0", "enable": "0"}),
                 ("DEV2_BULKDATA", {"stack": "0,0,0,0,0,0", "enable": "0"}),
             ]
-            for oid, payload in writes:
-                try:
-                    r = self.api.dm(oid, "so", payload)
-                    results[oid] = {
-                        "success": bool(r.get("success") or r.get("errorcode") == 0),
-                        "errorcode": r.get("errorcode"),
-                    }
-                except Exception as exc:
-                    results[oid] = {"success": False, "error": str(exc)}
+            with self.api.session():
+                for oid, payload in writes:
+                    try:
+                        r = self.api.dm(oid, "so", payload)
+                        results[oid] = {
+                            "success": bool(r.get("success") or r.get("errorcode") == 0),
+                            "errorcode": r.get("errorcode"),
+                        }
+                    except Exception as exc:
+                        results[oid] = {"success": False, "error": str(exc)}
 
             stop_cmd = "; ".join(f"killall -STOP {d} 2>/dev/null || true" for d in TELEMETRY_DAEMONS)
             self.ssh.run_shell(stop_cmd, timeout=8.0)
@@ -624,20 +627,21 @@ class SystemSuitesService:
                 }
 
             results: Dict[str, Any] = {}
-            for oid, fields in backup.items():
-                if not fields:
-                    continue
-                payload = {"stack": "0,0,0,0,0,0", **{k: str(v) for k, v in fields.items() if v is not None}}
-                if len(payload) == 1:
-                    continue
-                try:
-                    r = self.api.dm(oid, "so", payload)
-                    results[oid] = {
-                        "success": bool(r.get("success") or r.get("errorcode") == 0),
-                        "errorcode": r.get("errorcode"),
-                    }
-                except Exception as exc:
-                    results[oid] = {"success": False, "error": str(exc)}
+            with self.api.session():
+                for oid, fields in backup.items():
+                    if not fields:
+                        continue
+                    payload = {"stack": "0,0,0,0,0,0", **{k: str(v) for k, v in fields.items() if v is not None}}
+                    if len(payload) == 1:
+                        continue
+                    try:
+                        r = self.api.dm(oid, "so", payload)
+                        results[oid] = {
+                            "success": bool(r.get("success") or r.get("errorcode") == 0),
+                            "errorcode": r.get("errorcode"),
+                        }
+                    except Exception as exc:
+                        results[oid] = {"success": False, "error": str(exc)}
 
             cont_cmd = "; ".join(f"killall -CONT {d} 2>/dev/null || true" for d in TELEMETRY_DAEMONS)
             self.ssh.run_shell(cont_cmd, timeout=8.0)

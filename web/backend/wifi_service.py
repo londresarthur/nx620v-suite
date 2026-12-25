@@ -559,25 +559,26 @@ class WifiEngineeringService:
             ssids: List[Dict[str, Any]] = []
             clients: List[Dict[str, Any]] = []
 
-            for key, oid, target in (
-                ("radios", "DEV2_WIFI_RADIO", "radios"),
-                ("adt", "DEV2_ADT_WIFI_COMMON", "adt"),
-                ("ssids", "DEV2_WIFI_SSID", "ssids"),
-                ("clients", "DEV2_WIFI_ASSOC_DEV", "clients"),
-            ):
-                try:
-                    data = self.api.dm(oid, "gl", {"stack": "0,0,0,0,0,0"}).get("data", [])
-                    if isinstance(data, list):
-                        if target == "radios":
-                            radios = data
-                        elif target == "adt":
-                            adt_list = data
-                        elif target == "ssids":
-                            ssids = data
-                        else:
-                            clients = data
-                except Exception as exc:
-                    errors[key] = str(exc)
+            with self.api.session():
+                for key, oid, target in (
+                    ("radios", "DEV2_WIFI_RADIO", "radios"),
+                    ("adt", "DEV2_ADT_WIFI_COMMON", "adt"),
+                    ("ssids", "DEV2_WIFI_SSID", "ssids"),
+                    ("clients", "DEV2_WIFI_ASSOC_DEV", "clients"),
+                ):
+                    try:
+                        data = self.api.dm(oid, "gl", {"stack": "0,0,0,0,0,0"}).get("data", [])
+                        if isinstance(data, list):
+                            if target == "radios":
+                                radios = data
+                            elif target == "adt":
+                                adt_list = data
+                            elif target == "ssids":
+                                ssids = data
+                            else:
+                                clients = data
+                    except Exception as exc:
+                        errors[key] = str(exc)
 
             mark = f"NXDEV_{uuid.uuid4().hex[:6]}"
             shell = (

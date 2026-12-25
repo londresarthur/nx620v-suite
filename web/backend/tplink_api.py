@@ -6,6 +6,7 @@ do roteador NX620v (AES-128-CBC + RSA-512 sem padding + MD5).
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 import hashlib
 import http.client
 import json
@@ -214,6 +215,7 @@ class TPLinkGDPRClient:
         self.pwd_hash = ""
         self._aes: Optional[_AES128] = None
         self._referer = f"http://{host}/"
+        self._session_depth = 0
 
     @property
     def base(self) -> str:
@@ -275,7 +277,12 @@ class TPLinkGDPRClient:
             self._referer = f"{self.base}{page}"
             self.cookie = ""
             self.token = ""
-            self._http(page, "GET")
+            _, _, _, page_html = self._http(page, "GET")
+            if "user account has logged in" in page_html.lower():
+                raise TPLinkAPIError(
+                    "Conflito de sessão web: há um navegador logado em 192.168.1.1 (conta user). "
+                    "Faça logout na página do roteador antes de executar esta ação TR-181."
+                )
             st, _, _, txt = self._http("/cgi/getGDPRParm", "POST", "")
             if st != 200:
                 raise TPLinkAPIError(f"getGDPRParm HTTP {st}")
@@ -304,11 +311,16 @@ class TPLinkGDPRClient:
                 "operation": "cgi",
                 "oid": "/cgi/login",
             }
-            st, hdrs, set_cookies, _ = self._http(
+            st, hdrs, set_cookies, login_body = self._http(
                 "/cgi_gdpr?9",
                 "POST",
                 self._encrypt(json.dumps(payload, separators=(",", ":")), is_login=True),
             )
+            if "user account has logged in" in (login_body or "").lower():
+                raise TPLinkAPIError(
+                    "Conflito de sessão web: há um navegador logado em 192.168.1.1 (conta user). "
+                    "Faça logout na página do roteador antes de executar esta ação TR-181."
+                )
             jsess = next(
                 (c for c in set_cookies if "JSESSIONID=" in c and "deleted" not in c.lower()),
                 "",
@@ -321,11 +333,54 @@ class TPLinkGDPRClient:
                 raise TPLinkAPIError(f"Login falhou ({self.username}): HTTP {st}")
             self.cookie = jsess.split(";", 1)[0]
             _, _, _, home = self._http(page, "GET")
+            if "user account has logged in" in home.lower():
+                self.cookie = ""
+                self.token = ""
+                raise TPLinkAPIError(
+                    "Conflito de sessão web: há um navegador logado em 192.168.1.1 (conta user). "
+                    "Faça logout na página do roteador antes de executar esta ação TR-181."
+                )
             m_tok = re.search(r'var\s+token\s*=\s*"([^"]+)"', home)
             if not m_tok:
                 raise TPLinkAPIError("TokenID não encontrado pós-login")
             self.token = m_tok.group(1)
             self._referer = f"{self.base}/"
+
+    def logout(self) -> None:
+        """Encerra a sessão ativa em /cgi/logout para liberar imediatamente a GUI web 192.168.1.1."""
+        with self._lock:
+            if not self.cookie or not self.token or self._aes is None:
+                self.cookie = ""
+                self.token = ""
+                return
+            try:
+                req = {
+                    "data": {"stack": "0,0,0,0,0,0", "pstack": "0,0,0,0,0,0"},
+                    "operation": "cgi",
+                    "oid": "/cgi/logout",
+                }
+                self._http(
+                    "/cgi_gdpr?9",
+                    "POST",
+                    self._encrypt(json.dumps(req, separators=(",", ":")) + "\r\n", is_login=False),
+                )
+            except Exception:
+                pass
+            finally:
+                self.cookie = ""
+                self.token = ""
+
+    @contextmanager
+    def session(self):
+        """Mantém uma sessão HTTP efêmera para um lote de chamadas TR-181 e faz /cgi/logout ao sair."""
+        with self._lock:
+            self._session_depth += 1
+            try:
+                yield self
+            finally:
+                self._session_depth = max(0, self._session_depth - 1)
+                if self._session_depth == 0:
+                    self.logout()
 
     def dm(
         self,
@@ -339,6 +394,9 @@ class TPLinkGDPRClient:
             raise ValueError(f"Operação TR-181 inválida: {operation}")
         is_read = op in ("go", "gl")
         with self._lock:
+            if self._session_depth == 0:
+                with self.session():
+                    return self.dm(oid, op, data, _retry=_retry)
             if not self.cookie or not self.token:
                 self.login()
             default_stack = "0,0,0,0,0,0" if (op == "gl" or oid in _ZERO_STACK_OIDS) else "1,0,0,0,0,0"
@@ -376,6 +434,8 @@ class TPLinkGDPRClient:
                 raise TPLinkAPIError(f"DM {oid} ({op}) HTTP {st}")
             try:
                 dec = self._decrypt(raw)
+                if not dec.strip():
+                    return {"success": True, "raw": dec}
                 return json.loads(dec)
             except (json.JSONDecodeError, TPLinkAPIError) as exc:
                 self.cookie = ""
@@ -386,56 +446,58 @@ class TPLinkGDPRClient:
                 raise TPLinkAPIError(f"Resposta inválida de {oid} ({op}): {exc}") from exc
 
     def ensure_ssh_enabled(self, lifetime: int = 7200, force_restart: bool = False) -> Dict[str, Any]:
-        if not force_restart:
-            try:
-                cur = self.dm("DEV2_SSH_CFG", "go", {"stack": "0,0,0,0,0,0"}).get("data", {})
-                if cur.get("localEnabled") == "1":
-                    return {"success": True, "already_enabled": True}
-            except Exception:
-                pass
-        if force_restart:
-            self.dm("DEV2_SSH_CFG", "so", {"stack": "0,0,0,0,0,0", "localEnabled": "0"})
-            time.sleep(0.4)
-        return self.dm(
-            "DEV2_SSH_CFG",
-            "so",
-            {"stack": "0,0,0,0,0,0", "localEnabled": "1", "sessionLifeTime": str(lifetime)},
-        )
+        with self.session():
+            if not force_restart:
+                try:
+                    cur = self.dm("DEV2_SSH_CFG", "go", {"stack": "0,0,0,0,0,0"}).get("data", {})
+                    if cur.get("localEnabled") == "1":
+                        return {"success": True, "already_enabled": True}
+                except Exception:
+                    pass
+            if force_restart:
+                self.dm("DEV2_SSH_CFG", "so", {"stack": "0,0,0,0,0,0", "localEnabled": "0"})
+                time.sleep(0.4)
+            return self.dm(
+                "DEV2_SSH_CFG",
+                "so",
+                {"stack": "0,0,0,0,0,0", "localEnabled": "1", "sessionLifeTime": str(lifetime)},
+            )
 
     def get_snapshot(self) -> Dict[str, Any]:
-        dev = self.dm("DEV2_DEV_INFO", "go", {"stack": "0,0,0,0,0,0"}).get("data", {})
-        wan = self.dm("DEV2_LTE_WAN_CFG", "go", {"stack": "1,0,0,0,0,0"}).get("data", {})
-        link = self.dm("DEV2_LTE_LINK_CFG", "go", {"stack": "1,0,0,0,0,0"}).get("data", {})
-        l4 = self.dm("DEV2_LTE_4G_CELL_LOCK", "go", {"stack": "1,0,0,0,0,0"}).get("data", {})
-        l5 = self.dm("DEV2_LTE_5G_CELL_LOCK", "go", {"stack": "1,0,0,0,0,0"}).get("data", {})
-        band = self.dm("DEV2_LTE_BAND_SEARCH", "go", {"stack": "1,0,0,0,0,0"}).get("data", {})
-        cells = self.dm("DEV2_LTE_SERVING_CELL_INFO", "gl", {"stack": "0,0,0,0,0,0"}).get("data", [])
-        active_cells = [
-            c
-            for c in cells
-            if c.get("cellConnectionStatus") == "1"
-            or (
-                _is_valid_pci(c.get("PCI"))
-                and any(str(c.get(k) or "0") not in ("0", "", "-") for k in ("RSRP", "SSRSRP", "ARFCN"))
-            )
-        ]
-        xtp_cfg = self.dm("DEV2_XTP_LTE_INTF_CFG", "go", {"stack": "1,0,0,0,0,0"}).get("data", {})
-        wifi_radios = self.dm("DEV2_WIFI_RADIO", "gl", {"stack": "0,0,0,0,0,0"}).get("data", [])
-        wifi_adt = self.dm("DEV2_ADT_WIFI_COMMON", "gl", {"stack": "0,0,0,0,0,0"}).get("data", [])
-        _sync_radios_from_adt(wifi_radios, wifi_adt)
-        wifi_clients = self.dm("DEV2_WIFI_ASSOC_DEV", "gl", {"stack": "0,0,0,0,0,0"}).get("data", [])
-        return {
-            "device": dev,
-            "wan": wan,
-            "link": link,
-            "lock_4g": l4,
-            "lock_5g": l5,
-            "band_search": band,
-            "serving_cells": active_cells,
-            "traffic": xtp_cfg,
-            "wifi_radios": wifi_radios,
-            "wifi_clients": wifi_clients,
-        }
+        with self.session():
+            dev = self.dm("DEV2_DEV_INFO", "go", {"stack": "0,0,0,0,0,0"}).get("data", {})
+            wan = self.dm("DEV2_LTE_WAN_CFG", "go", {"stack": "1,0,0,0,0,0"}).get("data", {})
+            link = self.dm("DEV2_LTE_LINK_CFG", "go", {"stack": "1,0,0,0,0,0"}).get("data", {})
+            l4 = self.dm("DEV2_LTE_4G_CELL_LOCK", "go", {"stack": "1,0,0,0,0,0"}).get("data", {})
+            l5 = self.dm("DEV2_LTE_5G_CELL_LOCK", "go", {"stack": "1,0,0,0,0,0"}).get("data", {})
+            band = self.dm("DEV2_LTE_BAND_SEARCH", "go", {"stack": "1,0,0,0,0,0"}).get("data", {})
+            cells = self.dm("DEV2_LTE_SERVING_CELL_INFO", "gl", {"stack": "0,0,0,0,0,0"}).get("data", [])
+            active_cells = [
+                c
+                for c in cells
+                if c.get("cellConnectionStatus") == "1"
+                or (
+                    _is_valid_pci(c.get("PCI"))
+                    and any(str(c.get(k) or "0") not in ("0", "", "-") for k in ("RSRP", "SSRSRP", "ARFCN"))
+                )
+            ]
+            xtp_cfg = self.dm("DEV2_XTP_LTE_INTF_CFG", "go", {"stack": "1,0,0,0,0,0"}).get("data", {})
+            wifi_radios = self.dm("DEV2_WIFI_RADIO", "gl", {"stack": "0,0,0,0,0,0"}).get("data", [])
+            wifi_adt = self.dm("DEV2_ADT_WIFI_COMMON", "gl", {"stack": "0,0,0,0,0,0"}).get("data", [])
+            _sync_radios_from_adt(wifi_radios, wifi_adt)
+            wifi_clients = self.dm("DEV2_WIFI_ASSOC_DEV", "gl", {"stack": "0,0,0,0,0,0"}).get("data", [])
+            return {
+                "device": dev,
+                "wan": wan,
+                "link": link,
+                "lock_4g": l4,
+                "lock_5g": l5,
+                "band_search": band,
+                "serving_cells": active_cells,
+                "traffic": xtp_cfg,
+                "wifi_radios": wifi_radios,
+                "wifi_clients": wifi_clients,
+            }
 
     def set_5g_cell_lock(
         self,
@@ -472,14 +534,16 @@ class TPLinkGDPRClient:
         return self.dm("DEV2_LTE_WAN_CFG", "so", {"stack": "1,0,0,0,0,0", "networkPreferredModeSelected": mode})
 
     def get_mobiledog(self) -> Dict[str, Any]:
-        cfg = self.dm("MOBILEDOG_CFG", "go", {"stack": "0,0,0,0,0,0"})
-        st = self.dm("MOBILEDOG_STATUS", "go", {"stack": "0,0,0,0,0,0"})
-        return {"cfg": cfg.get("data", cfg), "status": st.get("data", st)}
+        with self.session():
+            cfg = self.dm("MOBILEDOG_CFG", "go", {"stack": "0,0,0,0,0,0"})
+            st = self.dm("MOBILEDOG_STATUS", "go", {"stack": "0,0,0,0,0,0"})
+            return {"cfg": cfg.get("data", cfg), "status": st.get("data", st)}
 
     def get_wifi_summary(self) -> Dict[str, Any]:
-        radios = self.dm("DEV2_WIFI_RADIO", "gl", {"stack": "0,0,0,0,0,0"}).get("data", [])
-        adt_list = self.dm("DEV2_ADT_WIFI_COMMON", "gl", {"stack": "0,0,0,0,0,0"}).get("data", [])
-        _sync_radios_from_adt(radios, adt_list)
-        ssids = self.dm("DEV2_WIFI_SSID", "gl", {"stack": "0,0,0,0,0,0"}).get("data", [])
-        clients = self.dm("DEV2_WIFI_ASSOC_DEV", "gl", {"stack": "0,0,0,0,0,0"}).get("data", [])
-        return {"radios": radios, "ssids": ssids, "clients": clients}
+        with self.session():
+            radios = self.dm("DEV2_WIFI_RADIO", "gl", {"stack": "0,0,0,0,0,0"}).get("data", [])
+            adt_list = self.dm("DEV2_ADT_WIFI_COMMON", "gl", {"stack": "0,0,0,0,0,0"}).get("data", [])
+            _sync_radios_from_adt(radios, adt_list)
+            ssids = self.dm("DEV2_WIFI_SSID", "gl", {"stack": "0,0,0,0,0,0"}).get("data", [])
+            clients = self.dm("DEV2_WIFI_ASSOC_DEV", "gl", {"stack": "0,0,0,0,0,0"}).get("data", [])
+            return {"radios": radios, "ssids": ssids, "clients": clients}

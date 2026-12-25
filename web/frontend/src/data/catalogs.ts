@@ -391,7 +391,7 @@ export const CATALOG_MOBILE_CLI_ALL: CatalogItem[] = [
   { cmd: 'get_sig_lvl', cat: 'comm RF', desc: 'Nível de sinal na camada AP' },
   { cmd: 'get_modem_sig_lvl', cat: 'comm RF', desc: 'Nível de sinal direto do MP (modem)' },
   { cmd: 'get_modem_rf_band_info', cat: 'comm RF', desc: 'Bandas RF suportadas/ativas no MP' },
-  { cmd: 'get_modem_ca_band_info', cat: 'comm CA', desc: 'Bandas de Carrier Aggregation (PCC + SCCs)' },
+  { cmd: 'get_modem_ca_band_info', cat: 'comm CA', desc: 'Cache CA do daemon mobile (vazio neste FW; use AT+EDMFAPP=6,4 e 6,10)' },
   { cmd: 'get_rt_param', cat: 'comm RF', desc: 'Parâmetros de rede em tempo real' },
   { cmd: 'get_pkt_stat', cat: 'comm Dados', desc: 'Estatísticas de pacotes TX/RX do MP' },
   { cmd: 'get_net_type', cat: 'comm RAT', desc: 'Tipo de rede ativa (LTE/5G SA/NSA)' },

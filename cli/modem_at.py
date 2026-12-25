@@ -99,6 +99,13 @@ E5GOPT_NAMES: Dict[int, str] = {
     7: "5G SA + NSA (7)",
 }
 
+# Tabelas de largura de banda (kHz) extraídas de /usr/sbin/mobile (MediaTek T750)
+LTE_BW_KHZ: Dict[int, int] = {0: 1400, 1: 3000, 2: 5000, 3: 10000, 4: 15000, 5: 20000}
+NR_BW_KHZ: Dict[int, int] = {
+    0: 5000, 1: 10000, 2: 15000, 3: 20000, 4: 25000, 5: 30000, 6: 40000,
+    7: 50000, 8: 60000, 9: 80000, 10: 90000, 11: 100000, 12: 200000, 13: 400000, 14: 70000,
+}
+
 
 @dataclass
 class CellEntry:
@@ -429,6 +436,132 @@ class RG500LModem:
 
     # --- Consultas de estado ---
 
+    @staticmethod
+    def parse_edmfapp_ca(raw_ca: str, raw_meas: str = "") -> Dict[str, object]:
+        """Parseia `AT+EDMFAPP=6,4` (PCC + SCCs LTE/NR) enriquecido com `AT+EDMFAPP=6,10`."""
+        def _pi(tok: str) -> Optional[int]:
+            s = (tok or "").strip()
+            return int(s) if s.lstrip("-").isdigit() else None
+
+        def _bw_mhz(khz: Optional[int]) -> Optional[float]:
+            if not khz or khz <= 0:
+                return None
+            v = khz / 1000.0
+            return int(v) if v.is_integer() else round(v, 1)
+
+        meas: Dict[str, Dict[str, Optional[float]]] = {}
+        for line in (raw_meas or "").replace("\r", "").splitlines():
+            mm = re.match(r'^\+EDMFAPP:\s*6,10,\s*"([^"]+)"\s*,(.*)$', line.strip())
+            if not mm:
+                continue
+            lbl = mm.group(1).strip()
+            vals = [_pi(t) for t in mm.group(2).split(",")]
+            ent: Dict[str, Optional[float]] = {}
+            if lbl.upper().startswith("NR"):
+                if len(vals) > 3 and vals[3] is not None and 0 < vals[3] < 127:
+                    ent["rsrp"] = float(-156 + vals[3])
+                if len(vals) > 4 and vals[4] is not None and 0 < vals[4] < 127:
+                    ent["rsrq"] = round(-43.0 + vals[4] * 0.5, 1)
+                if len(vals) > 5 and vals[5] is not None and 1 <= vals[5] <= 8:
+                    ent["ri"] = float(vals[5])
+                if len(vals) > 8 and vals[8] is not None and 0 <= vals[8] <= 15:
+                    ent["cqi"] = float(vals[8])
+                if len(vals) > 10 and vals[10] is not None and 0 <= vals[10] <= 127:
+                    if vals[10] > 0 or ent.get("rsrp") is not None:
+                        ent["sinr"] = round(-23.0 + vals[10] * 0.5, 1)
+            else:
+                rssi_v = vals[5] if len(vals) > 5 else None
+                rsrp_i = vals[2] if len(vals) > 2 else None
+                rsrq_i = vals[3] if len(vals) > 3 else None
+                if not (rssi_v == -140 and rsrp_i in (0, 1, None) and rsrq_i in (-1, 0, None)):
+                    if rsrp_i is not None and 1 < rsrp_i < 120:
+                        ent["rsrp"] = float(-140 + rsrp_i)
+                    if rsrq_i is not None and 0 <= rsrq_i <= 40 and ent.get("rsrp") is not None:
+                        ent["rsrq"] = round(-20.0 + rsrq_i * 0.5, 1)
+            meas[lbl] = ent
+
+        carriers: List[Dict[str, object]] = []
+        for line in (raw_ca or "").replace("\r", "").splitlines():
+            mc = re.match(r'^\+EDMFAPP:\s*6,4,\s*"([^"]+)"\s*,(.*)$', line.strip())
+            if not mc:
+                continue
+            lbl = mc.group(1).strip()
+            up = lbl.upper()
+            if not (up.startswith("LTE ") or up.startswith("NR ")):
+                continue
+            vals = [_pi(t) for t in mc.group(2).split(",")]
+            is_nr = up.startswith("NR")
+            is_pcc = "PCC" in up
+            bwt = NR_BW_KHZ if is_nr else LTE_BW_KHZ
+            if is_pcc:
+                if len(vals) < 5:
+                    continue
+                band_num, pci, arfcn, dl_c, ul_c = vals[0], vals[1], vals[2], vals[3], vals[4]
+                dl_st, ul_st = 2, 2
+            else:
+                if len(vals) < 7:
+                    continue
+                dl_st, ul_st = vals[0], vals[1]
+                band_num, pci, arfcn, dl_c, ul_c = vals[2], vals[3], vals[4], vals[5], vals[6]
+                if (dl_st in (0, None)) and (ul_st in (0, None)):
+                    continue
+            if band_num is None or band_num <= 0 or band_num >= 255:
+                continue
+            dl_mhz = _bw_mhz(bwt.get(dl_c) if dl_c is not None else None)
+            ul_mhz = _bw_mhz(bwt.get(ul_c) if ul_c is not None else None)
+            freq_mhz: Optional[float] = None
+            if arfcn is not None and arfcn >= 0:
+                if is_nr:
+                    freq_mhz, _ = nrarfcn_to_bands(arfcn)
+                else:
+                    info = earfcn_to_info(arfcn)
+                    if info:
+                        freq_mhz = info[1]
+            mi = meas.get(lbl) or {}
+            scc_m = re.search(r"SCC\s*(\d+)", up)
+            role = "PCC" if is_pcc else f"SCC {scc_m.group(1)}" if scc_m else "SCC"
+            carriers.append(
+                {
+                    "label": lbl,
+                    "role": role,
+                    "tech": "NR" if is_nr else "LTE",
+                    "band": f"n{band_num}" if is_nr else f"B{band_num}",
+                    "pci": pci,
+                    "arfcn": arfcn,
+                    "freq_mhz": freq_mhz,
+                    "dl_bw_mhz": dl_mhz,
+                    "ul_bw_mhz": ul_mhz,
+                    "rsrp": mi.get("rsrp"),
+                    "rsrq": mi.get("rsrq"),
+                    "sinr": mi.get("sinr"),
+                    "cqi": int(mi["cqi"]) if mi.get("cqi") is not None else None,
+                    "ri": int(mi["ri"]) if mi.get("ri") is not None else None,
+                }
+            )
+
+        lte_c = [c for c in carriers if c["tech"] == "LTE"]
+        nr_c = [c for c in carriers if c["tech"] == "NR"]
+        lte_combo = "+".join(str(c["band"]) for c in lte_c)
+        nr_combo = "+".join(str(c["band"]) for c in nr_c)
+        combo = f"{lte_combo} + {nr_combo}" if (lte_c and nr_c) else (lte_combo or nr_combo)
+        dl_sum = sum(float(c["dl_bw_mhz"]) for c in carriers if c.get("dl_bw_mhz") is not None)
+        total_dl = (int(dl_sum) if dl_sum.is_integer() else round(dl_sum, 1)) if dl_sum > 0 else None
+        parts = [f"{c['band']}({c['dl_bw_mhz']}M)" if c.get("dl_bw_mhz") is not None else str(c["band"]) for c in carriers]
+        summary = " + ".join(parts)
+        if summary and total_dl is not None:
+            summary += f" = {total_dl} MHz"
+        if summary and len(carriers) > 1:
+            summary += f" ({len(carriers)}CC)"
+        return {
+            "active": bool(carriers),
+            "is_ca": len(carriers) > 1,
+            "carrier_count": len(carriers),
+            "combo": combo,
+            "total_dl_bw_mhz": total_dl,
+            "summary": summary,
+            "carriers": carriers,
+        }
+
     def get_status(self) -> Dict[str, object]:
         cmds = [
             "ATI",
@@ -442,10 +575,13 @@ class RG500LModem:
             "AT+COPS?",
             "AT+ECELL",
             "AT+CGPADDR",
+            "AT+EDMFAPP=6,4",
+            "AT+EDMFAPP=6,10",
         ]
         res = self.at_batch(cmds)
         epbseh = decode_epbseh_response(res[3]) if "+EPBSEH:" in res[3] else {}
         cells = self.parse_ecell(res[9])
+        ca = self.parse_edmfapp_ca(res[11], res[12])
 
         rat_active = None
         rat_pref = None
@@ -478,6 +614,7 @@ class RG500LModem:
             "ecell_raw": res[9],
             "cells": cells,
             "cgpaddr": res[10],
+            "ca": ca,
         }
 
     # --- Operações de Lock e Rádio ---

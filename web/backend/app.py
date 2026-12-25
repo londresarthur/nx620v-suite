@@ -133,10 +133,12 @@ async def _collect_full_telemetry(
     include_extra: bool,
     include_at: bool,
     run_guards: bool = True,
+    include_ca: bool = True,
 ) -> Dict[str, Any]:
-    tel = await asyncio.to_thread(modem_svc.collect_telemetry, include_web, include_extra, include_at)
-    dev_up = (tel.get("web") or {}).get("device", {}).get("upTime")
-    up_int = int(dev_up) if str(dev_up or "").isdigit() else None
+    tel = await asyncio.to_thread(modem_svc.collect_telemetry, include_web, include_extra, include_at, include_ca)
+    sys_up = (tel.get("system") or {}).get("uptime_sec")
+    dev_up = sys_up if sys_up is not None else (tel.get("web") or {}).get("device", {}).get("upTime")
+    up_int = int(dev_up) if str(dev_up if dev_up is not None else "").isdigit() else None
     fan_st = await asyncio.to_thread(
         fan_svc.evaluate_telemetry,
         tel.get("thermals") or {},
@@ -204,12 +206,14 @@ async def _telemetry_loop() -> None:
                 include_extra=include_extra,
                 include_at=include_at,
                 run_guards=True,
+                include_ca=include_at and (not starlink_svc.active),
             )
             state.last_telemetry = tel
 
-            # Gravação de sessão no SQLite (inclui dl_kbps / ul_kbps)
+            # Gravação de sessão no SQLite (inclui dl_kbps / ul_kbps e bandas CA agregadas)
             if state.recording_session_id is not None:
                 serving = tel.get("serving")
+                ca_data = tel.get("ca") or {}
                 therms = tel.get("thermals") or {}
                 sys_m = tel.get("system") or {}
                 pa_temp = max(
@@ -218,13 +222,14 @@ async def _telemetry_loop() -> None:
                 )
                 dl_mbps = sys_m.get("dl_mbps")
                 ul_mbps = sys_m.get("ul_mbps")
+                band_recorded = (ca_data.get("combo") or None) or (serving.get("band") if serving else None)
                 await asyncio.to_thread(
                     db.add_sample,
                     state.recording_session_id,
                     {
                         "ts": tel["ts"],
                         "rat": serving.get("rat_name") if serving else tel.get("rat_active_name"),
-                        "band": serving.get("band") if serving else None,
+                        "band": band_recorded,
                         "arfcn": serving.get("arfcn") if serving else None,
                         "pci": serving.get("pci") if serving else None,
                         "plmn": serving.get("plmn") if serving else None,
@@ -236,7 +241,13 @@ async def _telemetry_loop() -> None:
                         "ul_kbps": round(float(ul_mbps) * 1000.0, 1) if ul_mbps is not None else None,
                         "temp_soc": therms.get("soc_max"),
                         "temp_pa": pa_temp,
-                        "raw": {"lock": tel.get("lock"), "ipv4": tel.get("ipv4"), "reg_4g": tel.get("reg_4g")},
+                        "raw": {
+                            "lock": tel.get("lock"),
+                            "ipv4": tel.get("ipv4"),
+                            "reg_4g": tel.get("reg_4g"),
+                            "ca": ca_data.get("combo") or "",
+                            "ca_bw_mhz": ca_data.get("total_dl_bw_mhz"),
+                        },
                     },
                 )
 
@@ -636,10 +647,11 @@ async def get_telemetry_now(fresh: bool = False):
     if fresh or not state.last_telemetry:
         try:
             tel = await _collect_full_telemetry(
-                include_web=True,
+                include_web=False,
                 include_extra=fresh,
                 include_at=True,
                 run_guards=False,
+                include_ca=not starlink_svc.active,
             )
             state.last_telemetry = tel
         except Exception as exc:

@@ -9,6 +9,7 @@ usado em js/encrypt.js da TP-Link) e MD5 usando apenas a biblioteca padrão.
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 import hashlib
 import http.client
 import json
@@ -235,6 +236,15 @@ class TPLinkGDPRClient:
         self.pwd_hash: str = ""
         self._aes: Optional[_AES128] = None
         self._referer: str = f"{self.base}/"
+        self._session_depth: int = 0
+
+    def configure(self, password: str, username: str = "admin") -> None:
+        """Armazena credenciais para login sob demanda sem abrir sessão HTTP antecipada."""
+        with self._lock:
+            self._password = password
+            self._username = username
+            self.cookie = ""
+            self.token = ""
 
     def _http(
         self,
@@ -310,7 +320,12 @@ class TPLinkGDPRClient:
             self.token = ""
 
             # Inicializa contexto (especialmente importante para /superadmin)
-            self._http(page, method="GET")
+            _, _, _, page_html = self._http(page, method="GET")
+            if "user account has logged in" in page_html.lower():
+                raise TPLinkAPIError(
+                    "Conflito de sessão web: há um navegador logado em 192.168.1.1 (conta user). "
+                    "Faça logout na página do roteador antes de executar esta ação TR-181."
+                )
 
             status, _, _, parm_txt = self._http("/cgi/getGDPRParm", method="POST", body="")
             if status != 200:
@@ -360,14 +375,59 @@ class TPLinkGDPRClient:
             self.cookie = jsession
 
             _, _, _, home_html = self._http(page, method="GET")
+            if "user account has logged in" in home_html.lower():
+                self.cookie = ""
+                self.token = ""
+                raise TPLinkAPIError(
+                    "Conflito de sessão web: há um navegador logado em 192.168.1.1 (conta user). "
+                    "Faça logout na página do roteador antes de executar esta ação TR-181."
+                )
             m_tok = re.search(r'var\s+token\s*=\s*"([^"]+)"', home_html)
             if not m_tok:
                 raise TPLinkAPIError("Não foi possível extrair TokenID após login.")
             self.token = m_tok.group(1)
             self._referer = f"{self.base}/"
 
+    def logout(self) -> None:
+        """Encerra a sessão ativa via /cgi/logout para liberar imediatamente a GUI web 192.168.1.1."""
+        with self._lock:
+            if not self.cookie or not self.token or self._aes is None:
+                self.cookie = ""
+                self.token = ""
+                return
+            try:
+                req_obj = {
+                    "data": {"stack": "0,0,0,0,0,0", "pstack": "0,0,0,0,0,0"},
+                    "operation": "cgi",
+                    "oid": "/cgi/logout",
+                }
+                body = self._encrypt_payload(json.dumps(req_obj, separators=(",", ":")) + "\r\n", is_login=False)
+                self._http("/cgi_gdpr?9", method="POST", body=body)
+            except Exception:
+                pass
+            finally:
+                self.cookie = ""
+                self.token = ""
+
+    @contextmanager
+    def session(self):
+        """Agrupa chamadas TR-181 em uma única sessão efêmera e faz /cgi/logout ao sair."""
+        with self._lock:
+            self._session_depth += 1
+            try:
+                yield self
+            finally:
+                self._session_depth = max(0, self._session_depth - 1)
+                if self._session_depth == 0:
+                    self.logout()
+
     def dm(self, oid: str, operation: str = "go", data: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         with self._lock:
+            if self._session_depth == 0:
+                with self.session():
+                    return self.dm(oid, operation, data)
+            if (not self.cookie or not self.token) and self._password:
+                self.login(self._password, self._username)
             is_read = operation.lower() in ("go", "gl")
             default_stack = "0,0,0,0,0,0" if (operation.lower() == "gl" or oid in _ZERO_STACK_OIDS) else "1,0,0,0,0,0"
             payload_data: Dict[str, Any] = {"stack": default_stack, "pstack": "0,0,0,0,0,0"}
@@ -415,26 +475,27 @@ class TPLinkGDPRClient:
 
     def ensure_ssh_enabled(self, lifetime: int = 7200, force_restart: bool = False) -> Dict[str, Any]:
         """Habilita (ou reinicia) o SSH local (porta 22) via DEV2_SSH_CFG (requer login admin)."""
-        safe_life = max(0, min(7200, int(lifetime)))
-        if not force_restart:
-            try:
-                cur = self.dm("DEV2_SSH_CFG", "go", {"stack": "0,0,0,0,0,0"}).get("data", {})
-                if str(cur.get("localEnabled")) == "1":
-                    return {"success": True, "already_enabled": True, "data": cur}
-            except Exception:
-                pass
-        else:
-            self.dm("DEV2_SSH_CFG", "so", {"stack": "0,0,0,0,0,0", "localEnabled": "0"})
-            time.sleep(0.4)
-        return self.dm(
-            "DEV2_SSH_CFG",
-            "so",
-            {
-                "stack": "0,0,0,0,0,0",
-                "localEnabled": "1",
-                "sessionLifeTime": str(safe_life),
-            },
-        )
+        with self.session():
+            safe_life = max(0, min(7200, int(lifetime)))
+            if not force_restart:
+                try:
+                    cur = self.dm("DEV2_SSH_CFG", "go", {"stack": "0,0,0,0,0,0"}).get("data", {})
+                    if str(cur.get("localEnabled")) == "1":
+                        return {"success": True, "already_enabled": True, "data": cur}
+                except Exception:
+                    pass
+            else:
+                self.dm("DEV2_SSH_CFG", "so", {"stack": "0,0,0,0,0,0", "localEnabled": "0"})
+                time.sleep(0.4)
+            return self.dm(
+                "DEV2_SSH_CFG",
+                "so",
+                {
+                    "stack": "0,0,0,0,0,0",
+                    "localEnabled": "1",
+                    "sessionLifeTime": str(safe_life),
+                },
+            )
 
     def get_device_info(self) -> Dict[str, Any]:
         return self.dm("DEV2_DEV_INFO", "go", {"stack": "0,0,0,0,0,0"}).get("data", {})
@@ -465,11 +526,12 @@ class TPLinkGDPRClient:
         return out
 
     def get_web_locks(self) -> Dict[str, Any]:
-        return {
-            "4g": self.dm("DEV2_LTE_4G_CELL_LOCK", "go", {"stack": "1,0,0,0,0,0"}).get("data", {}),
-            "5g": self.dm("DEV2_LTE_5G_CELL_LOCK", "go", {"stack": "1,0,0,0,0,0"}).get("data", {}),
-            "band_search": self.dm("DEV2_LTE_BAND_SEARCH", "go", {"stack": "1,0,0,0,0,0"}).get("data", {}),
-        }
+        with self.session():
+            return {
+                "4g": self.dm("DEV2_LTE_4G_CELL_LOCK", "go", {"stack": "1,0,0,0,0,0"}).get("data", {}),
+                "5g": self.dm("DEV2_LTE_5G_CELL_LOCK", "go", {"stack": "1,0,0,0,0,0"}).get("data", {}),
+                "band_search": self.dm("DEV2_LTE_BAND_SEARCH", "go", {"stack": "1,0,0,0,0,0"}).get("data", {}),
+            }
 
     def set_web_4g_cell_lock(self, enable: bool, earfcn: Optional[int] = None, pci: Optional[int] = None) -> Dict[str, Any]:
         data: Dict[str, Any] = {"stack": "1,0,0,0,0,0", "lteCelllockEnable": "1" if enable else "0"}

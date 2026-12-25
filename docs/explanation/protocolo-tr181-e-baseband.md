@@ -47,6 +47,13 @@ Uma vez autenticado com o `Cookie` de sessão e o `TokenID` retornado pelo login
 - `gl` (*get list*): lista todas as instâncias de uma tabela (ex.: `DEV2_WIFI_RADIO`, `DEV2_WIFI_ASSOC_DEV`).
 - `so` (*set object*): grava alterações persistentes em flash/configuração.
 
+### Sessão única no `httpd` e política zero-polling HTTP
+
+O `/bin/httpd` da TP-Link permite **apenas uma sessão HTTP ativa por vez** (e bloqueia `/superadmin` enquanto `/` estiver logado). Para que a página oficial `http://192.168.1.1` continue utilizável normalmente enquanto a suíte está rodando:
+
+- **Telemetria contínua 100% SSH:** uptime (`/proc/uptime`), Wi-Fi (`mt7915.dbdc.b0/b1.dat` + `iwconfig`), tráfego (`/proc/net/dev`) e Carrier Aggregation (`AT+EDMFAPP=6,4` + `AT+EDMFAPP=6,10` + `AT+ECELL` via `/usr/sbin/mobile_cli send_at_cmd`) nunca abrem sessão HTTP.
+- **Sessão efêmera sob demanda (`with api.session():`):** ações que realmente gravam ou consultam objetos TR-181 (como salvar SSID/Wi-Fi, 5G Cell Lock, privacidade ou habilitar SSH pós-reboot) fazem login, executam o lote e chamam `/cgi/logout` imediatamente ao terminar.
+
 ## 3. Por que usamos SSH persistente + Paramiko
 
 - **Telemetria contínua (`PersistentSSHBridge`)**: abrir uma conexão SSH nova a cada comando AT adicionaria centenas de milissegundos por consulta. A ponte mantém uma única sessão shell aberta e agrupa todos os comandos de cada ciclo de telemetria em um único bloco delimitado por marcadores (`__B_*__`), coletando RF, 24 sensores térmicos, CPU/RAM, portas e Wi-Fi em uma única ida e volta.

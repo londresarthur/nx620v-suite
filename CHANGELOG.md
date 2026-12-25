@@ -4,6 +4,20 @@ Registro de todas as alterações relevantes do projeto **nx620v-suite**, organi
 
 ---
 
+## 2026-12-25 — Carrier Aggregation (CA) via SSH (`AT+EDMFAPP=6,4`/`6,10`), fim do conflito com `192.168.1.1` e correção de `ubus listen` órfãos
+
+### Adicionado & Corrigido
+- **Carrier Aggregation (PCC + SCCs 4G/5G e EN-DC) 100% via SSH (`AT+EDMFAPP=6,4` e `AT+EDMFAPP=6,10`)**:
+  - Engenharia reversa de `/usr/sbin/mobile` e `/usr/bin/ql_ril_service` revelou que `mobile_cli get_modem_ca_band_info` retorna vazio neste firmware, mas o próprio daemon `mobile` alimenta `DEV2_LTE_SERVING_CELL_INFO` usando `AT+EDMFAPP=6,4` (portadoras `"LTE PCC"`, `"LTE SCC 1..4"`, `"NR PCC"`, `"NR SCC 1..4"` com banda, PCI, ARFCN e índices exatos de largura de banda DL/UL extraídos de `mobile`) e `AT+EDMFAPP=6,10` (RSRP/RSRQ/SINR/CQI/RI/TX Power por portadora), ambos acessíveis de forma segura via `/usr/sbin/mobile_cli send_at_cmd`.
+  - Implementados `parse_edmfapp_ca()` e `parse_edmfapp_meas()` em `web/backend/modem_service.py` e `cli/modem_at.py` (coletados a cada 15s no ciclo AT padrão e no Refresh, pulando apenas durante o modo Starlink D2D).
+  - **UI (`OverviewPage.tsx`, `types/api.ts`, `i18n/pt.ts`, `i18n/en.ts`)**: card Celular agora exibe o combo agregado (ex.: `B3+B7+B28 · 4G (LTE)` ou `n78 · 5G (NR)`) com chips `CA Ncc` e largura de banda total DL (`MHz DL`); tabela de células ganhou coluna `BW` e exibe linhas `PCC` e `SCC 1..4` junto das vizinhas `NEIGH`; gravações SQLite/CSV passaram a registrar a combinação CA agregada.
+- **Fim do bloqueio da GUI web oficial (`http://192.168.1.1`) enquanto a suíte está rodando**:
+  - Removido o polling HTTP periódico (`get_snapshot()` a cada 8s em `web/backend/modem_service.py` e `include_web=True` em `/api/telemetry`): uptime (`/proc/uptime`), metadados do dispositivo (`/etc/platform_ver`, `/etc/vendor_info`), resumo dos rádios Wi-Fi (`mt7915.dbdc.b0/b1.dat` + `iwconfig` + `operstate`), células/CA (`AT+EDMFAPP`) e contadores acumulados RX/TX do kernel (`/proc/net/dev`) agora são 100% SSH, sem tocar no `/bin/httpd`.
+  - Adicionados `logout()` (`POST /cgi_gdpr?9` -> `/cgi/logout`) e `session()` com auto-logout imediato em `web/backend/tplink_api.py` e `cli/tplink_api.py`, agrupando lotes TR-181 sob demanda em `wifi_service.py`, `system_suites.py`, `modem_service.py` e `cli/nx620v_suite.py` e exibindo mensagem clara caso outro navegador esteja logado como `user` em `192.168.1.1`.
+- **Correção do acúmulo de processos `ubus listen` órfãos (`web/backend/ssh_session.py`)**: `UbusListenerThread` agora registra `/tmp/nx620v_ubus_listen.pid` e limpa exclusivamente listeners `ubus listen ril.unsol.nw.signal` antigos verificando `/proc/$p/cmdline` ao iniciar e encerrar (nunca afetando `ubus call modem_pdn`).
+
+---
+
 ## 2026-12-25 — Wi-Fi 5 GHz 160 MHz (BASE 2): anúncio 802.11 honesto 2×2 / 2402 Mbps mantendo EEPROM 4×4
 
 ### Corrigido & Melhorado

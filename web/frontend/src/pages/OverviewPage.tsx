@@ -98,8 +98,9 @@ export const OverviewPage: React.FC = () => {
   const [chartMode, setChartMode] = useState<'rf' | 'temp'>('rf');
 
   const srv = telemetry?.serving;
+  const ca = telemetry?.ca;
   const sl = telemetry?.starlink || {};
-  const wRadios = telemetry?.web?.wifi_radios || [];
+  const wRadios = telemetry?.wifi_radios || telemetry?.web?.wifi_radios || [];
   const r2 = wRadios.find((x) => x.name === 'ra0') || {};
   const r5 = wRadios.find((x) => x.name === 'rai0') || {};
   const wl2 = telemetry?.wifi_live?.ra0 || {};
@@ -108,9 +109,26 @@ export const OverviewPage: React.FC = () => {
   const sys = telemetry?.system || {};
   const th = telemetry?.thermals || {};
   const fan = telemetry?.fan;
-  const tr = telemetry?.web?.traffic || {};
   const wc = (telemetry?.web?.serving_cells || [])[0];
   const rf = telemetry?.extra_rf || {};
+
+  const bandHeadline = ca?.combo || srv?.band || '-';
+  const caSubheader = useMemo(() => {
+    const parts: string[] = [];
+    if (ca?.summary) {
+      parts.push(ca.summary);
+    } else if (wc) {
+      parts.push(`BW ${wc.downBandWidth ?? '-'}/${wc.upBandWidth ?? '-'} kHz`);
+    }
+    const cqiVal = ca?.cqi ?? wc?.CQI;
+    const riVal = ca?.ri ?? wc?.RI;
+    if (cqiVal != null && cqiVal !== '' && cqiVal !== '0') parts.push(`CQI ${cqiVal}`);
+    if (riVal != null && riVal !== '' && riVal !== '0') parts.push(`RI ${riVal}`);
+    if (ca?.scs_khz) parts.push(`SCS ${ca.scs_khz} kHz`);
+    if (ca?.tx_pwr != null) parts.push(`TX ${ca.tx_pwr} dBm`);
+    if (wc?.downlinkModType) parts.push(`${wc.downlinkModType}/${wc.uplinkModType ?? '-'}`);
+    return parts.length ? parts.join(' · ') : undefined;
+  }, [ca, wc]);
 
   const cellScore = useMemo<number | null>(() => {
     if (!srv) return null;
@@ -318,8 +336,31 @@ export const OverviewPage: React.FC = () => {
                 />
               </Stack>
               <Typography variant="h6" sx={{ fontFamily: theme.m3.monoFont, fontWeight: 600 }}>
-                {srv ? `${srv.band || '-'} · ${srv.rat_name || '-'}` : telemetry?.rat_pref_name || '--'}
+                {srv ? `${bandHeadline} · ${srv.rat_name || '-'}` : telemetry?.rat_pref_name || '--'}
               </Typography>
+              <Stack direction="row" spacing={0.5} alignItems="center" flexWrap="wrap" sx={{ mt: 0.25, mb: 0.25 }}>
+                {ca?.is_ca && (
+                  <Chip
+                    size="small"
+                    label={`CA ${ca.carrier_count}CC`}
+                    sx={{
+                      height: 19,
+                      fontSize: '0.68rem',
+                      fontFamily: theme.m3.monoFont,
+                      bgcolor: theme.m3.tertiaryContainer,
+                      color: theme.m3.onTertiaryContainer,
+                    }}
+                  />
+                )}
+                {ca?.total_dl_bw_mhz != null && (
+                  <Chip
+                    size="small"
+                    variant="outlined"
+                    label={`${ca.total_dl_bw_mhz} MHz DL`}
+                    sx={{ height: 19, fontSize: '0.68rem', fontFamily: theme.m3.monoFont }}
+                  />
+                )}
+              </Stack>
               <Typography variant="caption" color="text.secondary" sx={{ fontFamily: theme.m3.monoFont }}>
                 {srv
                   ? `ARFCN ${srv.arfcn ?? '-'} · PCI ${srv.pci ?? '-'} · ${srv.operator || '-'}`
@@ -553,10 +594,10 @@ export const OverviewPage: React.FC = () => {
                 </Box>
                 <Box sx={{ textAlign: 'right', fontFamily: theme.m3.monoFont, fontSize: '0.75rem' }}>
                   <div>
-                    {t('overview.today')}: <b>{tr.dailyFlow ? fmtBytes(tr.dailyFlow) : '--'}</b>
+                    {t('overview.rxBoot')}: <b>{sys.rx_bytes != null ? fmtBytes(sys.rx_bytes) : '--'}</b>
                   </div>
                   <div>
-                    {t('overview.total')}: <b>{tr.totalStatistics ? fmtBytes(tr.totalStatistics) : '--'}</b>
+                    {t('overview.txBoot')}: <b>{sys.tx_bytes != null ? fmtBytes(sys.tx_bytes) : '--'}</b>
                   </div>
                 </Box>
               </Stack>
@@ -591,7 +632,7 @@ export const OverviewPage: React.FC = () => {
               }
               action={
                 <Typography variant="caption" sx={{ fontFamily: theme.m3.monoFont, color: 'success.main', pr: 1 }}>
-                  {t('overview.uptime')} {fmtUptime(telemetry?.web?.device?.upTime)}
+                  {t('overview.uptime')} {fmtUptime(sys.uptime_sec ?? telemetry?.web?.device?.upTime)}
                 </Typography>
               }
             />
@@ -723,11 +764,7 @@ export const OverviewPage: React.FC = () => {
               <span>{t('overview.cellsTitle')}</span>
             </Stack>
           }
-          subheader={
-            wc
-              ? `BW ${wc.downBandWidth ?? '-'}/${wc.upBandWidth ?? '-'} kHz · CQI ${wc.CQI ?? '-'} · RI ${wc.RI ?? '-'} · ${wc.downlinkModType ?? '-'}/${wc.uplinkModType ?? '-'}`
-              : undefined
-          }
+          subheader={caSubheader}
         />
         <TableContainer>
           <Table size="small">
@@ -737,6 +774,7 @@ export const OverviewPage: React.FC = () => {
                 <TableCell>{t('overview.rat')}</TableCell>
                 <TableCell>{t('overview.operator')}</TableCell>
                 <TableCell>{t('overview.band')}</TableCell>
+                <TableCell>{t('overview.bw')}</TableCell>
                 <TableCell>{t('overview.arfcn')}</TableCell>
                 <TableCell>{t('overview.freq')}</TableCell>
                 <TableCell>{t('overview.pci')}</TableCell>
@@ -751,41 +789,55 @@ export const OverviewPage: React.FC = () => {
             <TableBody>
               {!telemetry?.cells?.length ? (
                 <TableRow>
-                  <TableCell colSpan={13} align="center" sx={{ py: 2.5, color: 'text.secondary' }}>
+                  <TableCell colSpan={14} align="center" sx={{ py: 2.5, color: 'text.secondary' }}>
                     {t('overview.noCells')}
                   </TableCell>
                 </TableRow>
               ) : (
                 telemetry.cells.map((c, idx) => {
                   const isSat = c.arfcn === (sl.config?.earfcn ?? 3425) || c.plmn === (sl.config?.plmn || '72435');
+                  const isScc = Boolean(c.is_scc);
+                  const roleLabel = isSat ? 'SAT' : c.ca_role || (c.is_serving ? 'SERV' : 'NEIGH');
+                  const bwText =
+                    c.dl_bw_mhz != null && c.ul_bw_mhz != null
+                      ? `${c.dl_bw_mhz}/${c.ul_bw_mhz} M`
+                      : c.dl_bw_mhz != null
+                        ? `${c.dl_bw_mhz} M`
+                        : '-';
                   return (
                     <TableRow
-                      key={`${c.arfcn}-${c.pci}-${idx}`}
+                      key={`${c.ca_role || 'c'}-${c.arfcn}-${c.pci}-${idx}`}
                       sx={{
                         bgcolor: isSat
                           ? `${theme.m3.infoContainer}55`
-                          : c.is_serving
-                            ? `${theme.m3.primaryContainer}33`
-                            : undefined,
+                          : isScc
+                            ? `${theme.m3.tertiaryContainer}33`
+                            : c.is_serving
+                              ? `${theme.m3.primaryContainer}33`
+                              : undefined,
                       }}
                     >
                       <TableCell>
                         <Chip
                           size="small"
-                          label={isSat ? 'SAT' : c.is_serving ? 'SERV' : 'NEIGH'}
+                          label={roleLabel}
                           sx={{
                             height: 22,
                             fontSize: '0.7rem',
                             bgcolor: isSat
                               ? theme.m3.infoContainer
-                              : c.is_serving
-                                ? theme.m3.primaryContainer
-                                : theme.m3.surfaceContainerHigh,
+                              : isScc
+                                ? theme.m3.tertiaryContainer
+                                : c.is_serving
+                                  ? theme.m3.primaryContainer
+                                  : theme.m3.surfaceContainerHigh,
                             color: isSat
                               ? theme.m3.onInfoContainer
-                              : c.is_serving
-                                ? theme.m3.onPrimaryContainer
-                                : theme.m3.onSurfaceVariant,
+                              : isScc
+                                ? theme.m3.onTertiaryContainer
+                                : c.is_serving
+                                  ? theme.m3.onPrimaryContainer
+                                  : theme.m3.onSurfaceVariant,
                           }}
                         />
                       </TableCell>
@@ -794,6 +846,7 @@ export const OverviewPage: React.FC = () => {
                         {c.operator || '-'} {c.plmn ? `(${c.plmn})` : ''}
                       </TableCell>
                       <TableCell sx={{ fontWeight: 600 }}>{c.band || '-'}</TableCell>
+                      <TableCell sx={{ fontFamily: theme.m3.monoFont, whiteSpace: 'nowrap' }}>{bwText}</TableCell>
                       <TableCell sx={{ fontFamily: theme.m3.monoFont }}>{c.arfcn ?? '-'}</TableCell>
                       <TableCell sx={{ fontFamily: theme.m3.monoFont }}>{c.freq_mhz ?? '-'}</TableCell>
                       <TableCell sx={{ fontFamily: theme.m3.monoFont, fontWeight: 600 }}>{c.pci ?? '-'}</TableCell>
@@ -891,7 +944,7 @@ export const OverviewPage: React.FC = () => {
               }
             />
             <CardContent>
-              {Object.keys(rf).length > 0 && (
+              {(ca?.summary || Object.keys(rf).length > 0) && (
                 <Box
                   sx={{
                     p: 1,
@@ -904,7 +957,7 @@ export const OverviewPage: React.FC = () => {
                   }}
                 >
                   {[
-                    `CA: ${rf.ca_band_info || '-'}`,
+                    `CA: ${ca?.summary || rf.ca_band_info || '-'}`,
                     `LTE AMBR: ${(rf.lte_ambr || '-').split('\n')[0]}  |  NR AMBR: ${(rf.nr_ambr || '-').split('\n')[0]}`,
                     `LTE Tput: ${(rf.lte_throughput || '-').split('\n')[0]}  |  NR Tput: ${(rf.nr_throughput || '-').split('\n')[0]}`,
                   ].join('\n')}

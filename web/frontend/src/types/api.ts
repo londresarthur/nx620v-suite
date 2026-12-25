@@ -12,6 +12,9 @@ export type NavTab =
 
 export interface CellInfo {
   is_serving?: boolean;
+  is_scc?: boolean;
+  ca_role?: string;
+  ca_state?: number | null;
   rat?: number;
   rat_name?: string;
   cell_id?: string;
@@ -26,9 +29,69 @@ export interface CellInfo {
   arfcn?: number | null;
   band?: string;
   freq_mhz?: number | null;
+  dl_bw_mhz?: number | null;
+  ul_bw_mhz?: number | null;
+  scs_khz?: number | null;
   rsrp?: number | null;
   rsrq?: number | null;
   sinr?: number | null;
+  cqi?: number | null;
+  ri?: number | null;
+  tx_pwr?: number | null;
+  ca_combo?: string;
+  ca_count?: number;
+  total_dl_bw_mhz?: number | null;
+  total_ul_bw_mhz?: number | null;
+}
+
+export interface CaCarrier {
+  label: string;
+  role: string;
+  tech: 'LTE' | 'NR' | string;
+  rat: number;
+  rat_name: string;
+  is_pcc: boolean;
+  is_scc: boolean;
+  dl_state?: number | null;
+  ul_state?: number | null;
+  band_num?: number;
+  band: string;
+  pci?: number | null;
+  arfcn?: number | null;
+  freq_mhz?: number | null;
+  dl_bw_khz?: number | null;
+  ul_bw_khz?: number | null;
+  dl_bw_mhz?: number | null;
+  ul_bw_mhz?: number | null;
+  scs_khz?: number | null;
+  rsrp?: number | null;
+  rsrq?: number | null;
+  sinr?: number | null;
+  rssi?: number | null;
+  cqi?: number | null;
+  ri?: number | null;
+  tx_pwr?: number | null;
+}
+
+export interface CaInfo {
+  active?: boolean;
+  is_ca?: boolean;
+  carrier_count?: number;
+  lte_count?: number;
+  nr_count?: number;
+  is_endc?: boolean;
+  combo?: string;
+  lte_combo?: string;
+  nr_combo?: string;
+  total_dl_bw_mhz?: number | null;
+  total_ul_bw_mhz?: number | null;
+  summary?: string;
+  cqi?: number | null;
+  ri?: number | null;
+  tx_pwr?: number | null;
+  scs_khz?: number | null;
+  carriers?: CaCarrier[];
+  source?: string;
 }
 
 export interface FanConfig {
@@ -192,12 +255,14 @@ export interface TelemetryData {
     lte_hex?: string;
     nr_hex?: string;
   };
+  ca?: CaInfo;
   serving?: CellInfo | null;
   cells?: CellInfo[];
   extra_rf?: Record<string, string>;
   thermals?: Record<string, number | null>;
   throttling?: ThrottlingStatus;
   system?: {
+    uptime_sec?: number | null;
     cpu_pct?: number | null;
     cpu_mhz?: number | null;
     cpu_gov?: string;
@@ -207,12 +272,15 @@ export interface TelemetryData {
     mem_total_mb?: number | null;
     dl_mbps?: number;
     ul_mbps?: number;
+    rx_bytes?: number;
+    tx_bytes?: number;
     ports?: Record<string, { up?: boolean }>;
   };
   wifi_live?: {
     ra0?: { temp_c?: number | null; util_pct?: number | null; tx_per?: number | null; rx_per?: number | null };
     rai0?: { temp_c?: number | null; util_pct?: number | null; tx_per?: number | null; rx_per?: number | null };
   };
+  wifi_radios?: Array<Record<string, string>>;
   web?: {
     device?: {
       X_TP_DeviceModel?: string;

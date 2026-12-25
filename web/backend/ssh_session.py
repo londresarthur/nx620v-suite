@@ -547,6 +547,23 @@ class UbusListenerThread:
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
+    PID_FILE = "/tmp/nx620v_ubus_listen.pid"
+
+    def _cleanup_remote_listeners(self) -> None:
+        """Encerra apenas instâncias antigas de `ubus listen ril.unsol.nw.signal` da suíte (NUNCA `ubus call`)."""
+        if not self.bridge.connected:
+            return
+        try:
+            self.bridge.run_shell(
+                'for p in $(pidof ubus 2>/dev/null); do '
+                'if tr "\\0" " " < /proc/$p/cmdline 2>/dev/null | grep -q "ubus listen ril.unsol.nw.signal"; then '
+                'kill "$p" 2>/dev/null || true; fi; done; '
+                f'rm -f {self.PID_FILE} 2>/dev/null || true',
+                timeout=6.0,
+            )
+        except Exception:
+            pass
+
     def stop(self) -> None:
         self._stop.set()
         with self._proc_lock:
@@ -560,6 +577,7 @@ class UbusListenerThread:
                     proc.kill()
                 except Exception:
                     pass
+        self._cleanup_remote_listeners()
         if self._thread and self._thread.is_alive() and self._thread is not threading.current_thread():
             self._thread.join(timeout=2.5)
 
@@ -599,9 +617,15 @@ class UbusListenerThread:
                 assert proc.stdin is not None and proc.stdout is not None
                 topics_str = " ".join(self.TOPICS)
                 marker = f"__UBUS_READY_{uuid.uuid4().hex[:6]}__"
-                # NUNCA usar `killall ubus` (mata chamadas ubus call modem_pdn do firmware e derruba o 5G!)
-                # `exec ubus listen` garante que apenas este listener encerra junto com a sessão SSH.
-                proc.stdin.write(f"echo {marker}; exec ubus listen {topics_str}\n".encode("utf-8"))
+                # NUNCA usar `killall ubus` (mata chamadas ubus call modem_pdn do firmware e derruba o 5G!).
+                # Limpa apenas listeners órfãos da própria suíte verificando /proc/$p/cmdline antes de iniciar novo `exec ubus listen`.
+                cleanup_cmd = (
+                    'for p in $(pidof ubus 2>/dev/null); do '
+                    'if tr "\\0" " " < /proc/$p/cmdline 2>/dev/null | grep -q "ubus listen ril.unsol.nw.signal"; then '
+                    'kill "$p" 2>/dev/null || true; fi; done; '
+                    f'echo $$ > {self.PID_FILE}; '
+                )
+                proc.stdin.write(f"{cleanup_cmd}echo {marker}; exec ubus listen {topics_str}\n".encode("utf-8"))
                 proc.stdin.flush()
 
                 json_buf = ""

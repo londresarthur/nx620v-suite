@@ -77,11 +77,8 @@ def build_clients(host: str, admin_pass: str, use_api: bool = True) -> tuple[Opt
     api: Optional[TPLinkGDPRClient] = None
     if use_api and admin_pass:
         api = TPLinkGDPRClient(host=host)
-        try:
-            api.login(password=admin_pass, username="admin")
-        except TPLinkAPIError as exc:
-            print(f"[aviso] Login /superadmin falhou ({exc}); continuando apenas via SSH.")
-            api = None
+        # Armazena credenciais sem abrir sessão HTTP antecipada (evita derrubar 192.168.1.1 no navegador)
+        api.configure(password=admin_pass, username="admin")
     modem = RG500LModem(host=host, ssh_user="admin", ssh_password=admin_pass, api_client=api)
     return api, modem
 
@@ -112,12 +109,15 @@ def print_cells_table(cells: List[CellEntry]) -> None:
 def cmd_status(api: Optional[TPLinkGDPRClient], modem: RG500LModem) -> None:
     st = modem.get_status()
     print("\n================ NX620v / RG500L-EU STATUS ================")
+    web_cells: list = []
     if api:
         try:
-            dev = api.get_device_info()
-            wan = api.get_wan_cfg()
-            link = api.get_link_cfg()
-            locks = api.get_web_locks()
+            with api.session():
+                dev = api.get_device_info()
+                wan = api.get_wan_cfg()
+                link = api.get_link_cfg()
+                locks = api.get_web_locks()
+                web_cells = api.get_serving_cells()
             print(f"Modelo / FW : {dev.get('X_TP_DeviceModel')} | {dev.get('softwareVersion')} | Uptime: {dev.get('upTime')}s")
             print(f"Web RAT     : {wan.get('networkPreferredModeSelected')} | Conectado: {link.get('connectedBand') or '-'} ({link.get('workMode') or '-'}) | IPv4: {link.get('ipv4') or '-'}")
             l4 = locks.get("4g", {})
@@ -128,6 +128,9 @@ def cmd_status(api: Optional[TPLinkGDPRClient], modem: RG500LModem) -> None:
             print(f"[aviso] Falha ao ler resumo Web API: {exc}")
 
     print(f"Modem RAT   : ativo={st['rat_active_name']} | preferido={st['rat_pref_name']} ({st['erat_raw'].splitlines()[0] if st['erat_raw'] else '-'})")
+    ca = st.get("ca") or {}
+    if ca.get("summary"):
+        print(f"CA (SSH)    : {ca['summary']}")
     print(f"5G Option   : {st['e5gopt_name']}")
     print(f"AT CellLock : {st['emmchlck'].splitlines()[0] if st['emmchlck'] else '-'}")
     cereg_l = st["cereg"].splitlines()[0] if st.get("cereg") else "-"
@@ -139,25 +142,30 @@ def cmd_status(api: Optional[TPLinkGDPRClient], modem: RG500LModem) -> None:
         print(f"Bandas 3G   : {', '.join(bands.get('umts', [])) or '(nenhuma)'}")
         print(f"Bandas 4G   : {', '.join(bands.get('lte', [])) or '(nenhuma)'}")
         print(f"Bandas 5G   : {', '.join(bands.get('nr', [])) or '(nenhuma)'}")
+    ca_carriers = ca.get("carriers") or []
+    if ca_carriers:
+        print("\nPortadoras CA (AT+EDMFAPP=6,4 + 6,10):")
+        for c in ca_carriers:
+            bw = f"{c.get('dl_bw_mhz') or '-'}/{c.get('ul_bw_mhz') or '-'} MHz"
+            freq = f"{c['freq_mhz']:.2f} MHz" if c.get("freq_mhz") is not None else "-"
+            sig = f"RSRP={c['rsrp']}" if c.get("rsrp") is not None else "RSRP=-"
+            if c.get("sinr") is not None:
+                sig += f" SINR={c['sinr']}"
+            print(f"  {str(c.get('role')):<7} {str(c.get('tech')):<3} {str(c.get('band')):<5} BW={bw:<13} ARFCN={str(c.get('arfcn') or '-'):<8} PCI={str(c.get('pci') or '-'):<5} {freq:<12} {sig}")
     print("\nCélulas (AT+ECELL):")
     print_cells_table(st["cells"])
-    if api:
-        try:
-            web_cells = api.get_serving_cells()
-            if web_cells:
-                print("\nDetalhes Web API (DEV2_LTE_SERVING_CELL_INFO):")
-                for c in web_cells:
-                    rsrp = _first_metric(c.get("RSRP"), c.get("SSRSRP"))
-                    rsrq = _first_metric(c.get("RSRQ"), c.get("SSRSRQ"))
-                    sinr = _first_metric(c.get("SNR"), c.get("SSSINR"))
-                    print(
-                        f"  Band={c.get('band') or '-'} ARFCN={c.get('ARFCN') or '-'} PCI={c.get('PCI') or '-'} "
-                        f"BW={c.get('downBandWidth') or '-'}/{c.get('upBandWidth') or '-'}kHz "
-                        f"RSRP={rsrp} RSRQ={rsrq} SINR={sinr} CQI={c.get('CQI') or '-'} RI={c.get('RI') or '-'} "
-                        f"Mod={c.get('downlinkModType') or '-'}/{c.get('uplinkModType') or '-'} {c.get('ENCGI') or ''}"
-                    )
-        except Exception:
-            pass
+    if web_cells:
+        print("\nDetalhes Web API (DEV2_LTE_SERVING_CELL_INFO):")
+        for c in web_cells:
+            rsrp = _first_metric(c.get("RSRP"), c.get("SSRSRP"))
+            rsrq = _first_metric(c.get("RSRQ"), c.get("SSRSRQ"))
+            sinr = _first_metric(c.get("SNR"), c.get("SSSINR"))
+            print(
+                f"  Band={c.get('band') or '-'} ARFCN={c.get('ARFCN') or '-'} PCI={c.get('PCI') or '-'} "
+                f"BW={c.get('downBandWidth') or '-'}/{c.get('upBandWidth') or '-'}kHz "
+                f"RSRP={rsrp} RSRQ={rsrq} SINR={sinr} CQI={c.get('CQI') or '-'} RI={c.get('RI') or '-'} "
+                f"Mod={c.get('downlinkModType') or '-'}/{c.get('uplinkModType') or '-'} {c.get('ENCGI') or ''}"
+            )
     print("===========================================================\n")
 
 
@@ -238,8 +246,9 @@ def cmd_unlock(
     print("  AT+COPS=0   ->", extra_outs[1])
     if api:
         try:
-            api.set_web_4g_cell_lock(enable=False)
-            api.set_web_5g_cell_lock(enable=False)
+            with api.session():
+                api.set_web_4g_cell_lock(enable=False)
+                api.set_web_5g_cell_lock(enable=False)
             print("  Web UI 4G/5G Cell Lock desativados.")
         except Exception as exc:
             print(f"  [aviso] Web UI unlock: {exc}")
@@ -273,12 +282,12 @@ def cmd_scan_bands(modem: RG500LModem, bands_spec: str, dwell: float) -> None:
 
 def cmd_monitor(api: Optional[TPLinkGDPRClient], modem: RG500LModem, interval: float) -> None:
     safe_iv = max(1.0, min(60.0, float(interval)))
-    print(f"Monitorando sinal a cada {safe_iv:.1f}s (Ctrl+C para sair)...")
+    print(f"Monitorando sinal via SSH (CA + células, sem polling HTTP) a cada {safe_iv:.1f}s (Ctrl+C para sair)...")
     try:
         while True:
             print("\033[2J\033[H", end="", flush=True)
             print(f"Atualizado em: {time.strftime('%Y-%m-%d %H:%M:%S')}")
-            cmd_status(api, modem)
+            cmd_status(None, modem)
             time.sleep(safe_iv)
     except KeyboardInterrupt:
         print("\nMonitor encerrado.")
@@ -613,8 +622,15 @@ def main() -> int:
     if args.command == "status":
         cmd_status(api, modem)
     elif args.command == "cells":
-        raw = modem.at("AT+ECELL")
-        print_cells_table(modem.parse_ecell(raw))
+        outs = modem.at_batch(["AT+ECELL", "AT+EDMFAPP=6,4", "AT+EDMFAPP=6,10"])
+        ca = modem.parse_edmfapp_ca(outs[1], outs[2])
+        if ca.get("summary"):
+            print(f"CA (SSH): {ca['summary']}")
+            for c in ca.get("carriers") or []:
+                bw = f"{c.get('dl_bw_mhz') or '-'}/{c.get('ul_bw_mhz') or '-'} MHz"
+                print(f"  {str(c.get('role')):<7} {str(c.get('tech')):<3} {str(c.get('band')):<5} BW={bw:<13} ARFCN={c.get('arfcn') or '-'} PCI={c.get('pci') or '-'}")
+            print()
+        print_cells_table(modem.parse_ecell(outs[0]))
     elif args.command == "lock-earfcn":
         cmd_lock_earfcn(
             modem,
