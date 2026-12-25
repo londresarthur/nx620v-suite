@@ -26,30 +26,35 @@ O motivo físico está na combinação de **três fatores**:
 
 Toda a operação roda em um `tmpfs` de 2 MB montado sobre `/var/run/misc/misc_ro`, deixando a partição UBI de fábrica (`ubi1:misc_ro`, montada em `ro`) **completamente intacta**. Qualquer reboot ou reversão restaura o roteador 100% ao estado original de fábrica.
 
-1. **Primer de calibração `T4` pós-boot (~5 s em RAM):**
-   Monta `tmpfs` em `/var/run/misc/misc_ro`, zera temporariamente `0x196/0x197/0x198 = 0x00` (`5GePA=0`, `5GeLNA=0`, `TSSI=0`), sobe `rai0` em `BW=3` (com `IEEE80211H=0, DfsEnable=0` para evitar espera de CAC durante o primer) e dispara troca de canal (`Channel=40`, e `100` se o bloco alvo for 100–128). O N9 para de dar *bypass* e executa **~463 ms de calibração real** na SRAM do MT7915.
-2. **EEPROM BASE 2 em RAM + `DisableCalFree=1`:**
-   Restaura a EEPROM original no `tmpfs` (religando `5GePA=0x3f` e `5GeLNA=0x0d` e **mantendo `4×4` `0x190=0x64`**) e aplica apenas **2 bytes**:
+1. **Primer de calibração `T4` pós-boot 100% legal com DFS ativo (`DfsEnable=1, IEEE80211H=1`):**
+   Monta `tmpfs` em `/var/run/misc/misc_ro`, zera temporariamente `0x196/0x197/0x198 = 0x00` (`5GePA=0`, `5GeLNA=0`, `TSSI=0`), sobe `rai0` em `BW=3` **com `IEEE80211H=1` e `DfsEnable=1`** (zero transmissão ilegal durante o CAC), aguarda o término do CAC silencioso de ~65 s (`ShowDfsRDMode=1` → `RDMode[0]=0`) e dispara o pulso `PhyChannel` **80 MHz → 160 MHz** no mesmo bloco DFS já liberado. Como `DfsSwitchCheck == 0` (`RDMode == 0`) e `5GePA == 0`, o N9 executa **~346 ms (80M) + ~513 ms (160M) de calibração real** na SRAM do MT7915 (calibrando ambos os blocos de 160 MHz em um único primer por boot).
+2. **EEPROM calibrada em RAM + `DisableCalFree=1` (preservando 100% da potência base 22 dBm para alcance à distância):**
+   Restaura a EEPROM original no `tmpfs` (religando `5GePA=0x3f` e `5GeLNA=0x0d` e **mantendo `4×4` `0x190=0x64` e base `0x34B..0x376=0x2c` = 22 dBm intacta**) e aplica apenas **2 bytes**:
    - `0x052 = 0x96` (junto com `DisableCalFree=1` em `/var/Wireless/RT2860AP/mt7915.dbdc.b1.dat`)
-   - `0x197 = 0x00` (`eTSSI OFF` — transmissão em malha aberta estável)
-3. **Anúncio 802.11 honesto (`2×2 / 2402 Mbps`) + preservação dos recursos Wi-Fi 6:**
-   Define `HT_TxStream=2` e `HT_RxStream=2` no `.dat` enquanto **mantém `0x190=0x64` (`4×4`) na EEPROM** — assim os 4 caminhos RF/PA de `Sx[0]+Sx[1]` continuam ativos e balanceados no hardware, mas os beacons anunciam corretamente **MIMO 2×2 / PHY 2402 Mbps** (evitando falso anúncio `4×4 / 4804 Mbps` em apps como WiFiman ou sounding `4×2` para clientes 3×3/4×4). Em A/B controlado no mesmo ponto (`-37 dBm`), `HT_TxStream=2` foi inclusive ligeiramente melhor que `HT_TxStream=4` (**3,08% vs 3,60% PER**; **91,7 vs 83,8 Mbps**). Ao voltar para 80 MHz, `HT_TxStream=4 / HT_RxStream=4` é restaurado automaticamente.
-   Mantém intactos **`TxPower=100%`**, **Explicit & Implicit Beamforming ON** (`ETxBfEnCond=1`, `ITxBfEn=1`, `TBF_HE=1`), **`SKUCtrl=1`**, `MU-OFDMA/MU-MIMO=1`, `SCS=1`, `A-MSDU=1` e `HtBaWinSize=256`.
+   - `0x197 = 0x00` (`eTSSI OFF` — malha aberta estável mesmo a 70–76 °C, sem deriva térmica do loop TSSI)
+3. **Otimizações MAC comprovadas em ablação A/B/A (+150 Mbps) + anúncio 802.11 honesto (`2×2 / 2402 Mbps`):**
+   - `HT_MpduDensity=0` (**+76 Mbps** — elimina delimitadores *dummy* obrigatórios entre MPDUs no A-MPDU)
+   - `MuOfdmaDlEnable=0` e `MuMimoDlEnable=0` (**+66 Mbps** e elimina quedas de jitter de ~300 Mbps do agendador MU)
+   - `TxBurst=1` (**+45 Mbps** — reduz *backoff* entre rajadas)
+   - `VHT_BW=2;2;2;2;2;2;2` (configura corretamente todas as 7 interfaces MBSS virtuais `rai0..rai6`)
+   - `HT_TxStream=2` e `HT_RxStream=2` no `.dat` mantendo **`0x190=0x64` (`4×4`)** na EEPROM — os 4 caminhos RF/PA de `Sx[0]+Sx[1]` continuam balanceados no hardware, enquanto os beacons anunciam corretamente **MIMO 2×2 / PHY 2402 Mbps**.
+   - Mantém intactos **`TxPower=100%`**, **Explicit & Implicit Beamforming ON** (`ETxBfEnCond=1`, `ITxBfEn=1`, `TBF_HE=1`), **`SKUCtrl=1`**, `APTxop` e `TxCmdMode=1` de fábrica, `SCS=1`, `A-MSDU=1` (MEC padrão — forçar `2× A-MSDU` em 160 MHz piora o PER) e `HtBaWinSize=256`.
+   - Ao voltar para 80 MHz, todos os parâmetros (`VHT_BW=1;1;1;1;1;1;1`, `HT_TxStream=4`, `HT_RxStream=4`, `HT_MpduDensity=5`, `MuOfdmaDlEnable=1`, `MuMimoDlEnable=1`, `TxBurst=0`, `DisableCalFree=0`) e o `tmpfs` são revertidos automaticamente.
 
-### Resultados reais medidos em bancada (Canal 36 vs controle)
+### Resultados reais medidos em bancada local (cliente C nativo `nx_speedc` ↔ `nx_speedd` em 100% tráfego Wi-Fi, mediana de 3 rodadas)
 
-| Condição | Largura / Canal | Velocidade DL (4x) | TX PER | Taxa TX negociada | Temp |
-|---|---|---:|---:|---|---:|
-| **Stock 80 MHz (referência)** | 80 MHz · CH 48 | 319,6 Mbps | **0,26%** | `HE_SU 80M 2S-MCS11 (1201)` | 74 °C |
-| **Stock 160 MHz a frio (antes do T4)** | 160 MHz · CH 36 | **19,3 Mbps** | 15,3–44,7% | `HE_SU 40M 1S-MCS1 (34)` | 78 °C |
-| **Apenas `2×2` (`0x190=0x52`, sem T4)** | 160 MHz · CH 36 | **53,6 Mbps** | 21,66% | `HE_SU 80M 1S-MCS2 (108)` | 78 °C |
-| **Pós-T4 → 100% Stock (`tmpfs` desmontado)** | 160 MHz · CH 36 | 204–223 Mbps | 4,00–6,93% | `HE_SU 160M 2S-MCS8/10 (1729–2161)` | 76–80 °C |
-| **Base 1: `T4` + só `eTSSI OFF` (`4×4, BF ON, 100%`)** | 160 MHz · CH 36 | 155,6 Mbps* | 1,28% (`0,53–1,65%`) | `HE_SU 160M 2S-MCS10/11` | 68 °C |
-| **BASE 2: `T4` + `eTSSI OFF` + `0x52=96` + `DCF=1` (`4×4, BF ON, SKU=1, 100%`)** | **160 MHz · CH 36** | **100% da banda*** | **0,65%** (`0,53–0,74%`, 5/5) | **`HE_SU 160M 2S-MCS11 (2401/2401)`** | **66–68 °C** |
+| Condição | Largura / Canal | DL Mediana (máx) | TX PER | Taxa TX / B/MPDU |
+|---|---|---:|---:|---|
+| **Stock 80 MHz 4×4 (referência)** | 80 MHz · CH 100 | 974–994 Mbps (999) | **0,00–0,12%** | `2S-M11 (1201)` · `2918 B/MPDU` |
+| **Stock 160 MHz a frio (sem T4)** | 160 MHz · CH 100 | **15–37 Mbps** | **43–48%** | `40M/80M 1S-M1` · 76–80 °C |
+| **160 MHz calibrado + MAC stock** | 160 MHz · CH 100 | 1.238 Mbps (1.248) | 1,18% | `2S-M9 (1921)` · `1460 B/MPDU` |
+| **160 MHz calibrado + 3 MAC tweaks (DFS legal a frio)** | **160 MHz · CH 100** | **1.332–1.349 Mbps (1.371)** | **0,38–1,60%** | **`2S-M9/M10 (1921–2161)` · 66–76 °C** |
+| **160 MHz calibrado + 3 MAC tweaks (DFS legal a frio)** | **160 MHz · CH 48** | **1.195–1.251 Mbps (1.273)** | **0,42–1,19%** | **`2S-M8/M9 (1729–1921)`** |
+| **160 MHz distância simulada (`TxPower=10%`)** | 160 MHz · CH 100 | **1.348 Mbps** (vs 990 em 80M) | 2,14% | `2S-M9` (+358 Mbps vs 80 MHz!) |
 
-*\*Nos testes finais multi-mirror, o cabo Ethernet no mesmo servidor marcou 116–159 Mbps; o Wi-Fi em 160 MHz BASE 2 saturou 100% da banda com ping `0–1 ms` (0% perda). Desligar `Beamforming` ou `SKUCtrl` em `4×4` piorou ligeiramente (`0,76–0,95%`) frente ao `BASE 2` com `BF=ON` (`0,65%`).*
-
-> **Nota sobre Canal 36 vs Canal 100:** o **Canal 36 (`5,25 GHz`, centro `50`)** é o bloco recomendado — entrega ~5–6 dB mais margem linear no FEM externo e mantém PER consistente abaixo de **0,75%**. O Canal 100 (`5,57 GHz`, centro `114`) também funciona em 2401 Mbps pós-T4, mas apresenta PER mais elevado (~7–17%) por atenuação de frequência e menor margem linear do ePA em UNII-2C.
+> **Recomendação de canal (atualizada com bancada LAN 1,35 Gbps):**
+> - **Canal 100 (`5500–5660 MHz`, centro `114`):** entrega o **maior throughput absoluto (`1.330–1.370 Mbps`, `PER 0,38–1,6%`)** em espectro limpo (UNII-2C).
+> - **Canal 48 (`5180–5340 MHz`, centro `50`):** melhor escolha no bloco baixo (**`1.200–1.251 Mbps`, `PER 0,42–1,19%`**), +113 Mbps acima do `CH 36` quando há redes vizinhas no canal primário 36.
 
 ---
 

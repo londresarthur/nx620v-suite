@@ -4,6 +4,23 @@ Registro de todas as alterações relevantes do projeto **nx620v-suite**, organi
 
 ---
 
+## 2026-12-25 — Wi-Fi 5 GHz 160 MHz: calibração T4 100% legal com DFS (`PhyChannel` pós-CAC), otimizações MAC (+150 Mbps → 1,35 Gbps) e persistência pós-reboot de todos os LEDs
+
+### Melhorado — Wi-Fi 5 GHz 160 MHz (`web/backend/wifi_service.py`, `cli/nx620v_suite.py`, `docs/how-to/wifi-160mhz-mt7915.md`)
+- **Primer de calibração `T4` 100% legal com `DfsEnable=1` + `IEEE80211H=1` (zero `DfsEnable=0` em qualquer instante)**:
+  - Engenharia reversa de `DfsSwitchCheck`, `AsicSwitchChannel` e `set_phy_channel_proc` em `mt_wifi.ko` mostrou que o comando `iwpriv rai0 set PhyChannel=...` invoca `AsicSwitchChannel` diretamente mantendo `RDMode=0` (sem reiniciar CAC nem desativar detecção de radar).
+  - Validado a partir de **reboot a frio real (`uptime = 82,9s`, SRAM da N9 zerada)**: após aguardar o CAC legal silencioso (~65–72 s até `ShowDfsRDMode=1` retornar `RDMode[0]=0`) com `5GePA=0` em `tmpfs`, o pulso `PhyChannel` **80 MHz → 160 MHz** no mesmo bloco DFS já liberado executa **`346 ms` (80M) + `513 ms` (160M)** de calibração real da N9, elevando o enlace de **`15–37 Mbps` (`PER 43–48%`, `1S-M1`, 76–80 °C)** direto para **`1.332–1.371 Mbps` (`PER 0,38%`)** no CH 100 e **`1.195–1.251 Mbps` (`PER 0,42–1,19%`)** no CH 48.
+- **Otimizações MAC comprovadas em ablação isolada 1-a-1 (âncoras A/B/A em CH 100, cliente C nativo, 3 repetições cada)**:
+  - Adicionados ao perfil 160 MHz (e revertidos automaticamente ao voltar para 80 MHz): **`HT_MpduDensity=0`** (+76 Mbps), **`MuOfdmaDlEnable=0` + `MuMimoDlEnable=0`** (+66 Mbps e fim das quedas de ~300 Mbps) e **`TxBurst=1`** (+45 Mbps) — salto líquido de **+150 Mbps** (`1.206 → 1.370 Mbps` em `2S-M9`, `1.238 → 1.349 Mbps` AUTO) preservando **100% da potência base de fábrica (`22 dBm`)** para manter alcance à distância (`1.348 Mbps` mesmo em `TxPower=10%`, +358 Mbps acima de 80 MHz 4×4).
+  - Corrigido `VHT_BW` para `2;2;2;2;2;2;2` (e `1;1;1;1;1;1;1` na reversão) cobrindo todas as 7 interfaces MBSS (`rai0..rai6`), e ajustado cooldown do `Guard 160M` para `210 s` comportando os dois ciclos legais de CAC no primeiro boot.
+  - Descartados com prova experimental: forçar `2×/4× A-MSDU` via `mec_ctrl`/`tx_amsdu` (eleva PER mesmo a 0,85% base), `WHNAT=0` (derruba link), `APTxop=94` e `TxCmdMode=0` (neutros ou piores que padrão), `ReCal=0:7..12` (coloca N9 em `RfTest` / timeout) e redução global de potência base (sacrifica alcance).
+
+### Adicionado — Persistência pós-reboot de todos os LEDs (`web/backend/system_suites.py`, `web/backend/app.py`)
+- Estendido `set_switch_option()` / `POST /api/suites/switch` com parâmetro opcional `master_led` (`0`/`1`), gravando `/proc/tp_led_switch` (e zerando `/sys/class/leds/*/brightness` quando `0`) e salvando `boot_master_led` no SQLite.
+- `apply_saved_boot_profile()` e `get_boot_reapply_status()` agora reaplicam automaticamente **tanto os LEDs Ethernet (`/proc/rtl8367s/hw_led`) quanto o Master LED / LEDs frontais (`/proc/tp_led_switch` + `/sys/class/leds/*`)** após qualquer reboot, e `POST /api/suites/revert-all` restaura ambos para ON.
+
+---
+
 ## 2026-12-25 — Carrier Aggregation (CA) via SSH (`AT+EDMFAPP=6,4`/`6,10`), fim do conflito com `192.168.1.1` e correção de `ubus listen` órfãos
 
 ### Adicionado & Corrigido

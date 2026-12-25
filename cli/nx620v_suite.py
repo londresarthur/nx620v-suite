@@ -330,9 +330,13 @@ export PATH
 if mount | grep -q "tmpfs on /var/run/misc/misc_ro"; then umount /var/run/misc/misc_ro 2>/dev/null || true; fi
 rm -rf /tmp/nx620v_misc_ro_orig /tmp/nx620v_160_t4_primed /tmp/nx620v_b1.dat.base /tmp/nx620v_160.status
 DAT_FILE="/var/Wireless/RT2860AP/mt7915.dbdc.b1.dat"
-sed -i 's/^VHT_BW=.*/VHT_BW=1/' "$DAT_FILE" 2>/dev/null || true
+sed -i 's/^VHT_BW=.*/VHT_BW=1;1;1;1;1;1;1/' "$DAT_FILE" 2>/dev/null || true
 sed -i 's/^HT_TxStream=.*/HT_TxStream=4/' "$DAT_FILE" 2>/dev/null || true
 sed -i 's/^HT_RxStream=.*/HT_RxStream=4/' "$DAT_FILE" 2>/dev/null || true
+sed -i 's/^HT_MpduDensity=.*/HT_MpduDensity=5/' "$DAT_FILE" 2>/dev/null || true
+sed -i 's/^MuOfdmaDlEnable=.*/MuOfdmaDlEnable=1/' "$DAT_FILE" 2>/dev/null || true
+sed -i 's/^MuMimoDlEnable=.*/MuMimoDlEnable=1/' "$DAT_FILE" 2>/dev/null || true
+sed -i 's/^TxBurst=.*/TxBurst=0/' "$DAT_FILE" 2>/dev/null || true
 if grep -q '^DisableCalFree=' "$DAT_FILE" 2>/dev/null; then sed -i 's/^DisableCalFree=.*/DisableCalFree=0/' "$DAT_FILE"; fi
 UP_IFACES=$(/sbin/ifconfig 2>/dev/null | awk '/^(rai|apclii|wdsi|meshi)[0-9]+[ \\t]/ {print $1}')
 for ifc in $UP_IFACES; do [ "$ifc" = "rai0" ] && continue; /sbin/ifconfig "$ifc" down 2>/dev/null || true; done
@@ -359,11 +363,17 @@ for ifc in $UP_IFACES; do [ "$ifc" = "rai0" ] && continue; /sbin/ifconfig "$ifc"
         raise ValueError(f"Canal {channel} não suporta 160 MHz contíguo (use 36..64 ou 100..128).")
 
     fp = "1" if reprime else "0"
+    cen160 = 114 if channel >= 100 else 50
+    cen80 = 42 if channel <= 48 else (58 if channel <= 64 else (106 if channel <= 112 else 122))
+    ext_cha = 1 if channel in (36, 44, 52, 60, 100, 108, 116, 124) else 3
     script = f"""#!/bin/sh
 trap '' HUP
 PATH=/usr/sbin:/sbin:/usr/bin:/bin
 export PATH
 TARGET_CH={channel}
+CEN160={cen160}
+CEN80={cen80}
+EXT_CHA={ext_cha}
 FORCE_REPRIME={fp}
 MISC_DIR="/var/run/misc/misc_ro"
 MISC_BAK="/tmp/nx620v_misc_ro_orig"
@@ -384,6 +394,19 @@ echo $$ > "$LOCK_DIR/pid"
 trap 'rm -rf "$LOCK_DIR"' EXIT INT TERM
 set_status() {{ echo "STATE=$1" > "$STATUS_FILE"; echo "CHANNEL=$TARGET_CH" >> "$STATUS_FILE"; [ -n "$2" ] && echo "DETAIL=$2" >> "$STATUS_FILE"; }}
 set_kv() {{ if grep -q "^$1=" "$DAT_FILE" 2>/dev/null; then sed -i "s/^$1=.*/$1=$2/" "$DAT_FILE"; else echo "$1=$2" >> "$DAT_FILE"; fi; }}
+wait_dfs_cac_done() {{
+    w=0
+    while [ "$w" -lt 95 ]; do
+        M="NXCAC_$$_$w"
+        echo "$M" > /dev/kmsg 2>/dev/null || true
+        /usr/sbin/iwpriv rai0 set ShowDfsRDMode=1 >/dev/null 2>&1 || true
+        sleep 0.25
+        RDM=$(dmesg | tail -n 80 | awk -v m="$M" 'index($0,m){{f=1;next}} f{{print}}' | grep -E 'RDMode\\[0\\]=0|RDMode: 0' || true)
+        [ -n "$RDM" ] && return 0
+        sleep 5; w=$((w + 5))
+    done
+    return 1
+}}
 get_5g_up_ifaces() {{ /sbin/ifconfig 2>/dev/null | awk '/^(rai|apclii|wdsi|meshi)[0-9]+[ \\t]/ {{print $1}}'; }}
 down_all_5g() {{ for ifc in $1; do [ "$ifc" = "rai0" ] && continue; /sbin/ifconfig "$ifc" down 2>/dev/null || true; done; /sbin/ifconfig rai0 down 2>/dev/null || true; }}
 up_all_5g() {{ /sbin/ifconfig rai0 up 2>/dev/null || true; for ifc in $1; do [ "$ifc" = "rai0" ] && continue; /sbin/ifconfig "$ifc" up 2>/dev/null || true; done; }}
@@ -399,25 +422,27 @@ UP_IFACES=$(get_5g_up_ifaces)
 case " $UP_IFACES " in *" rai0 "*) ;; *) UP_IFACES="rai0 $UP_IFACES" ;; esac
 cp "$DAT_FILE" "$DAT_BASE"
 if [ "$FORCE_REPRIME" = "1" ] || [ ! -f "$PRIMED_FLAG" ]; then
-    set_status "PRIMING_T4" "calibrando SRAM N9"
+    set_status "PRIMING_T4" "calibrando SRAM N9 legalmente pos-CAC DFS (CH $TARGET_CH)"
     cp "$E2P_ORIG" "$E2P_FILE"; chmod 644 "$E2P_FILE"
     echo -ne "\\x00" | dd of="$E2P_FILE" bs=1 seek=$((0x196)) conv=notrunc 2>/dev/null
     echo -ne "\\x00" | dd of="$E2P_FILE" bs=1 seek=$((0x197)) conv=notrunc 2>/dev/null
     echo -ne "\\x00" | dd of="$E2P_FILE" bs=1 seek=$((0x198)) conv=notrunc 2>/dev/null
-    set_kv AutoChannelSelect 0; set_kv Channel 36; set_kv HT_BW 1; set_kv VHT_BW 2; set_kv IEEE80211H 0; set_kv DfsEnable 0
+    set_kv AutoChannelSelect 0; set_kv Channel "$TARGET_CH"; set_kv HT_BW 1; set_kv VHT_BW "2;2;2;2;2;2;2"
+    set_kv HT_TxStream 2; set_kv HT_RxStream 2; set_kv IEEE80211H 1; set_kv DfsEnable 1; set_kv DisableCalFree 0
     down_all_5g "$UP_IFACES"; sleep 2; /sbin/ifconfig rai0 up 2>/dev/null || true; sleep 2
-    /usr/sbin/iwpriv rai0 set HtBw=1 >/dev/null 2>&1 || true
-    /usr/sbin/iwpriv rai0 set VhtBw=2 >/dev/null 2>&1 || true
-    /usr/sbin/iwpriv rai0 set Channel=100 >/dev/null 2>&1 || true; sleep 2
-    /usr/sbin/iwpriv rai0 set Channel=40 >/dev/null 2>&1 || true; sleep 2
+    wait_dfs_cac_done || true
+    sleep 1
+    /usr/sbin/iwpriv rai0 set PhyChannel="1-1-1-2-$EXT_CHA-$TARGET_CH-$CEN80-0-2-2-$CEN80-0" >/dev/null 2>&1 || true; sleep 1
+    /usr/sbin/iwpriv rai0 set PhyChannel="1-1-2-3-$EXT_CHA-$TARGET_CH-$CEN160-0-2-3-$CEN160-0" >/dev/null 2>&1 || true; sleep 2
     touch "$PRIMED_FLAG"
 fi
 set_status "APPLYING_160" "aplicando 160 MHz CH $TARGET_CH"
 cp "$DAT_BASE" "$DAT_FILE"; cp "$E2P_ORIG" "$E2P_FILE"; chmod 644 "$E2P_FILE"
 echo -ne "\\x96" | dd of="$E2P_FILE" bs=1 seek=$((0x52)) conv=notrunc 2>/dev/null
 echo -ne "\\x00" | dd of="$E2P_FILE" bs=1 seek=$((0x197)) conv=notrunc 2>/dev/null
-set_kv AutoChannelSelect 0; set_kv Channel "$TARGET_CH"; set_kv HT_BW 1; set_kv VHT_BW 2
+set_kv AutoChannelSelect 0; set_kv Channel "$TARGET_CH"; set_kv HT_BW 1; set_kv VHT_BW "2;2;2;2;2;2;2"
 set_kv HT_TxStream 2; set_kv HT_RxStream 2; set_kv IEEE80211H 1; set_kv DfsEnable 1; set_kv DisableCalFree 1
+set_kv HT_MpduDensity 0; set_kv MuOfdmaDlEnable 0; set_kv MuMimoDlEnable 0; set_kv TxBurst 1
 down_all_5g "$UP_IFACES"; sleep 2; up_all_5g "$UP_IFACES"; sleep 3
 MARK="NX160CHK_$$"
 echo "$MARK" > /dev/kmsg 2>/dev/null || true

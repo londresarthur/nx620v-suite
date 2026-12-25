@@ -355,20 +355,33 @@ class SystemSuitesService:
                 self.db.set_settings({"boot_hwnat_enabled": "1" if enabled else "0"})
             return {"ok": True, "enabled": enabled, "raw": out}
 
-    def set_switch_option(self, hw_led: Optional[int] = None, port_mirror: Optional[int] = None) -> Dict[str, Any]:
+    def set_switch_option(
+        self,
+        hw_led: Optional[int] = None,
+        port_mirror: Optional[int] = None,
+        master_led: Optional[int] = None,
+    ) -> Dict[str, Any]:
         with self._lock:
             cmds: List[str] = []
             hw_v: Optional[int] = None
             pm_v: Optional[int] = None
+            ml_v: Optional[int] = None
             if hw_led is not None:
                 hw_v = 1 if int(hw_led) else 0
                 cmds.append(f"echo {hw_v} > /proc/rtl8367s/hw_led 2>&1")
             if port_mirror is not None:
                 pm_v = 1 if int(port_mirror) else 0
                 cmds.append(f"echo {pm_v} > /proc/rtl8367s/port_mirror 2>&1")
+            if master_led is not None:
+                ml_v = 1 if int(master_led) else 0
+                cmds.append(f"echo {ml_v} > /proc/tp_led_switch 2>&1")
+                if ml_v == 0:
+                    cmds.append(
+                        'for f in /sys/class/leds/*/brightness; do [ -w "$f" ] && echo 0 > "$f" 2>/dev/null || true; done'
+                    )
             if not cmds:
                 raise ValueError("Nenhuma opção informada")
-            cmds.append("cat /proc/rtl8367s/hw_led /proc/rtl8367s/port_mirror 2>&1")
+            cmds.append("cat /proc/rtl8367s/hw_led /proc/rtl8367s/port_mirror /proc/tp_led_switch 2>&1")
             out = self.ssh.run_shell("; ".join(cmds), timeout=8.0)
             if hw_v is not None:
                 m_led = re.search(r"hw_led=(\d)", out)
@@ -376,6 +389,12 @@ class SystemSuitesService:
                     raise RuntimeError(f"Falha ao gravar hw_led={hw_v} (saída: {out.strip()}).")
                 if self.db:
                     self.db.set_settings({"boot_eth_led": str(hw_v)})
+            if ml_v is not None:
+                m_ml = re.search(r"led_switch=(\d)", out)
+                if m_ml and int(m_ml.group(1)) != ml_v:
+                    raise RuntimeError(f"Falha ao gravar tp_led_switch={ml_v} (saída: {out.strip()}).")
+                if self.db:
+                    self.db.set_settings({"boot_master_led": str(ml_v)})
             return {"ok": True, "raw": out}
 
     def update_wan_cfg(self, updates: Dict[str, Any]) -> Dict[str, Any]:
@@ -668,6 +687,7 @@ class SystemSuitesService:
                     "cpu_governor": s.get("boot_cpu_governor") or "",
                     "hwnat_enabled": s.get("boot_hwnat_enabled") or "",
                     "eth_led": s.get("boot_eth_led") or "",
+                    "master_led": s.get("boot_master_led") or "",
                     "privacy_locked": s.get("privacy_locked") == "1",
                 },
                 "reapply_count": self.reapply_count,
@@ -708,6 +728,13 @@ class SystemSuitesService:
                     actions.append(f"eth_led={eth_led_s}")
                 except Exception as exc:
                     errors.append(f"eth_led: {exc}")
+            master_led_s = s.get("boot_master_led") or ""
+            if master_led_s in ("0", "1"):
+                try:
+                    self.set_switch_option(master_led=int(master_led_s))
+                    actions.append(f"master_led={master_led_s}")
+                except Exception as exc:
+                    errors.append(f"master_led: {exc}")
             if s.get("privacy_locked") == "1":
                 try:
                     stop_cmd = "; ".join(f"killall -STOP {d} 2>/dev/null || true" for d in TELEMETRY_DAEMONS)

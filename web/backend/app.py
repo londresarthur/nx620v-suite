@@ -537,6 +537,7 @@ class HwnatToggleReq(BaseModel):
 class SwitchOptReq(BaseModel):
     hw_led: Optional[int] = None
     port_mirror: Optional[int] = None
+    master_led: Optional[int] = None
 
 
 class WanCfgUpdateReq(BaseModel):
@@ -1042,7 +1043,7 @@ async def suites_hwnat_toggle(req: HwnatToggleReq):
 @app.post("/api/suites/switch", dependencies=[Depends(check_pin)])
 async def suites_switch_opt(req: SwitchOptReq):
     try:
-        return await asyncio.to_thread(sys_svc.set_switch_option, req.hw_led, req.port_mirror)
+        return await asyncio.to_thread(sys_svc.set_switch_option, req.hw_led, req.port_mirror, req.master_led)
     except ValueError as e:
         raise HTTPException(400, str(e))
 
@@ -1273,11 +1274,10 @@ def _revert_all_mods() -> Dict[str, Any]:
     try:
         r_cpu = sys_svc.set_cpu_governor("schedutil")
         r_nat = sys_svc.set_hwnat_enabled(True)
-        r_sw = sys_svc.set_switch_option(hw_led=1, port_mirror=0)
-        ssh_bridge.run_shell("echo 1 > /proc/tp_led_switch 2>/dev/null || true", timeout=6.0)
+        r_sw = sys_svc.set_switch_option(hw_led=1, port_mirror=0, master_led=1)
         hw_ok = bool(r_cpu.get("ok")) and bool(r_nat.get("ok")) and bool(r_sw.get("ok"))
         if hw_ok:
-            db.set_settings({"boot_cpu_governor": "", "boot_hwnat_enabled": "", "boot_eth_led": ""})
+            db.set_settings({"boot_cpu_governor": "", "boot_hwnat_enabled": "", "boot_eth_led": "", "boot_master_led": ""})
         steps["hardware"] = {
             "ok": hw_ok,
             "detail": "CPU schedutil, HWNAT ON, ETH LEDs ON, port_mirror OFF",
