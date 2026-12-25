@@ -4,7 +4,33 @@ Registro de todas as alterações relevantes do projeto **nx620v-suite**, organi
 
 ---
 
-## Próximo commit — Gestão de eSIM (eUICC)
+## 2026-12-25 — Wi-Fi 5 GHz 160 MHz (MT7915): diagnóstico de causa raiz e receita BASE 2 em RAM (PER < 1%)
+
+### Descoberta técnica e investigação de bancada
+- **Causa raiz da queda de velocidade em 160 MHz no TP-Link NX620v**: com captura de logs internos do firmware N9 (`fwlog=0:2` + `fw_dbg=15`), desmontagem do `mt_wifi.ko` (`cal_free_data_get`, `rtmp_ee_load_from_bin`) e testes A/B controlados após reboot a frio, comprovou-se que a EEPROM 5 GHz de fábrica (`/var/run/misc/misc_ro/0x01A40000`) habilita `5GePA[1]/5GeLNA[1]/TSSI[2]` (`0x196=0x3f`, `0x197=0x15`, `0x198=0x0d`), mas deixa toda a região de Pre-Cal DPD (`0x0e00..0x8000`, `0x0062=0x00`) zerada. Em boot frio em `BW=3` (duplo sintetizador `Sx[0]+Sx[1]`), o N9 imprime `Bypass load DPD !` e encerra `halPhyCalSwChCal` em 14 ms, deixando a SRAM TX/DPD descalibrada (`HE 160M 1S MCS0` com 98,2% PER; downlink travado em 11–46 Mbps / `1S-MCS0/1`, mesmo aplicando o mod `2×2` `0x190=0x52` sozinho).
+- **Prova real do primer de calibração `T4` em RAM (10/10 falhas antes vs 17/17 sucessos após em 2 boots independentes)**: montar `tmpfs` (2 MB) sobre `/var/run/misc/misc_ro` (mantendo `ubi1:misc_ro` intocada em `ro`) e zerar `0x196/0x197/0x198=0x00` por ~5 s durante troca de canal em `BW=3` faz o N9 executar ~463 ms de calibração real nos dois sintetizadores e popular a SRAM do silício (que persiste após `ifconfig rai0 down/up`), elevando o downlink a frio de **19,3 Mbps (`1S-MCS1`)** para **~220 Mbps (`2S-MCS8/11`)** mesmo após desmontar o `tmpfs`.
+- **Isolamento estatístico para meta PER < 1% (receita `BASE 2`)**:
+  - `Stock pós-T4` no CH 36 (`TxPower` 100%→10%): `3,73%–6,93%` PER (potência sozinha não baixou de 3,7%).
+  - `Base 1` (`T4` + apenas `eTSSI OFF` `0x197=0x00`, `4×4`, `BF ON`, `SKU=1`, `TxPower=100%`, 5x): média **1,28% PER** (`0,53%–1,65%`) — desligar o loop fechado de TSSI externo eliminou a oscilação de ganho em 160 MHz.
+  - **`BASE 2`** (`T4` + `0x197=0x00` + `0x052=0x96` + `DisableCalFree=1`, mantendo `4×4` `0x190=0x64`, `TxPower=100%`, `ETxBf=1`, `ITxBf=1`, `SKUCtrl=1`, `MU-OFDMA/MU-MIMO=1`, `SCS=1`, `A-MSDU=1`, `BAWinSize=256`, 5x): **média de 0,65% PER (`0,53%–0,74%`, 5/5 rodadas abaixo de 1%)**, travado em **`2401/2401 Mbps` (`HE_SU 160M 2S-MCS11`)**, **66–68 °C** e ping **0–1 ms (0% perda)**.
+  - Estudo comparativo de `ETxBf`/`ITxBf`/`SKUCtrl` e parâmetros MAC/PHY (`SCSEnable`, `HtRdg`, `MuOfdmaDl/MuMimoDl`, `HtAmsdu`, `HtBaWinSize`) confirmou que, mantendo `4×4` (`0x190=0x64`), preservar Beamforming e `SKUCtrl=1` supera `BF=OFF + SKU=0` (`0,65%` vs `0,77%`).
+
+### Adicionado & Alterado
+- **Backend Wi-Fi (`web/backend/wifi_service.py`, `web/backend/app.py`)**:
+  - Implementada automação completa e 100% em RAM da receita **BASE 2** (`_ensure_misc_ro_tmpfs`, `_run_t4_calibration_primer`, `_apply_base2_eeprom_and_reload`, `read_base2_status`, `parse_base2_status`, `restore_stock_5g_eeprom`), com trava rígida que aborta caso `tmpfs` não esteja montado sobre `/var/run/misc/misc_ro` (zero risco de escrita na flash), preservação do `.dat` do usuário (SSID/PSK/TxPower/país) e fast-path via `iwpriv` quando o `T4` + `BASE 2` já está ativo no boot atual.
+  - `apply_160mhz_live()` e `check_and_enforce_160mhz()` (`Guard 160M`) agora aplicam `T4` + `BASE 2` automaticamente (incluindo detecção de reboot e fallback 80 MHz no `rai6 up`).
+  - Adicionado endpoint `POST /api/wifi/revert-160-ram` e parâmetros opcionais `calibrate_base2`/`force_reprime` em `POST /api/wifi/force-160`.
+  - `update_radio_tr181()` (ao voltar para 80/40/20 MHz ou desligar 5G) e `POST /api/suites/revert-all` agora desmontam o `tmpfs` e restauram `DisableCalFree=0` + EEPROM de fábrica automaticamente.
+- **Frontend React/TS (`web/frontend/`, bundle atualizado em `web/static/`)**:
+  - `WifiPage.tsx`, `types/api.ts`, `i18n/pt.ts`, `i18n/en.ts`: exibição de **`TX PER`** no cabeçalho dos rádios, badge **`BASE 2 · T4+eTSSI OFF`** com tooltip dos registradores `e2p`, estado de carregamento no botão `160 MHz (BASE 2)` e botão rápido `Desmontar RAM` quando `tmpfs` estiver ativo.
+  - `catalogs.ts`: adicionados `HtBaWinSize`, `HtRdg`, `SCSEnable` e `SKUCtrl` ao catálogo `AC_IWPRIV`.
+- **CLI (`cli/nx620v_suite.py`, `cli/modem_at.py`)**:
+  - Adicionado subcomando `wifi-160` (`--channel`, `--reprime`, `--revert`, `--status`) e helper `RG500LModem.run_shell()` para aplicar, inspecionar ou reverter a receita BASE 2 diretamente pelo terminal.
+- **Documentação**: atualizados `docs/how-to/wifi-160mhz-mt7915.md`, `docs/explanation/arquitetura-e-engenharia-reversa.md`, `docs/reference/api-http-endpoints.md` e `README.md` com causa raiz, explicação física de cada alteração, tabela de bancada e guia completo (automático + manual).
+
+---
+
+## `f8258be` — Gestão de eSIM (eUICC)
 
 ### Adicionado
 - **Aba eSIM**: leitura do EID, da memória livre e dos perfis; troca de perfil; exclusão de perfil desativado, com confirmação pelos 4 últimos dígitos do ICCID (`web/backend/esim_service.py`, `EsimPage.tsx`).
@@ -15,7 +41,7 @@ Registro de todas as alterações relevantes do projeto **nx620v-suite**, organi
 
 ---
 
-## Próximo commit — Compatibilidade SSH com chave efêmera do Dropbear (NX620v BBA 3.0)
+## `6396822` — 2026-12-24 — Compatibilidade SSH com chave efêmera do Dropbear (NX620v BBA 3.0)
 
 ### Corrigido
 - **Erro `Host key verification failed` após reboot ou reinício do Dropbear**: o Dropbear do TP-Link NX620v gera uma chave RSA efêmera em RAM a cada boot ou renovação do `DEV2_SSH_CFG`. Alterado o padrão de `NX620V_SSH_STRICT_HOST_KEY` para `0` (opt-in `=1` para pinagem TOFU estrita) em `web/backend/config.py`, `cli/modem_at.py`, `.env.example`, `README.md` e `docs/tutorials/primeiros-passos.md`.

@@ -284,6 +284,132 @@ def cmd_monitor(api: Optional[TPLinkGDPRClient], modem: RG500LModem, interval: f
         print("\nMonitor encerrado.")
 
 
+VALID_160_CHANNELS = (36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128)
+
+
+def cmd_wifi_160(
+    modem: RG500LModem,
+    channel: int = 36,
+    reprime: bool = False,
+    revert: bool = False,
+    status_only: bool = False,
+) -> None:
+    """Aplica, consulta ou reverte a receita BASE 2 (100% RAM) para Wi-Fi 5 GHz 160 MHz (<1% PER)."""
+    if status_only:
+        out = modem.run_shell(
+            [
+                'mount | grep "/var/run/misc/misc_ro"',
+                '[ -f /tmp/nx620v_160_t4_primed ] && echo "T4_PRIMED=1" || echo "T4_PRIMED=0"',
+                'grep -E "^(Channel|VHT_BW|TxPower|HT_TxStream|DisableCalFree|ETxBfEnCond|ITxBfEn|SKUenable)=" /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat',
+                "/usr/sbin/iwpriv rai0 e2p 52",
+                "/usr/sbin/iwpriv rai0 e2p 190",
+                "/usr/sbin/iwpriv rai0 e2p 197",
+                "/usr/sbin/iwconfig rai0",
+                "/usr/sbin/iwpriv rai0 stat | grep -E 'CurrentTemperature|Tx success|Tx fail|Rx with CRC|Last TX Rate'",
+            ],
+            timeout=18.0,
+        )
+        print(out.strip())
+        return
+
+    if revert:
+        print("Desmontando tmpfs de /var/run/misc/misc_ro e restaurando 5 GHz stock (80 MHz)...")
+        out = modem.run_shell(
+            [
+                'if mount | grep -q "tmpfs on /var/run/misc/misc_ro"; then umount /var/run/misc/misc_ro 2>&1 || true; fi',
+                "rm -rf /tmp/nx620v_misc_ro_orig /tmp/nx620v_160_t4_primed /tmp/nx620v_b1.dat.pre_t4",
+                "sed -i 's/^VHT_BW=.*/VHT_BW=1/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
+                "if grep -q '^DisableCalFree=' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat; then sed -i 's/^DisableCalFree=.*/DisableCalFree=0/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat; fi",
+                "/sbin/ifconfig rai6 down 2>/dev/null || true; /sbin/ifconfig rai0 down; sleep 2",
+                "/sbin/ifconfig rai0 up; /sbin/ifconfig rai6 up 2>/dev/null || true; sleep 2",
+                'mount | grep "/var/run/misc/misc_ro"',
+                "/usr/sbin/iwpriv rai0 e2p 52; /usr/sbin/iwpriv rai0 e2p 197",
+            ],
+            timeout=30.0,
+        )
+        print(out.strip())
+        return
+
+    if channel not in VALID_160_CHANNELS:
+        raise ValueError(f"Canal {channel} não suporta 160 MHz contíguo (use 36..64 ou 100..128).")
+
+    print(f"[1/3] Montando tmpfs 2 MB em RAM sobre /var/run/misc/misc_ro (flash ro intacta)...")
+    out_m = modem.run_shell(
+        [
+            'if ! mount | grep -q "tmpfs on /var/run/misc/misc_ro"; then '
+            "rm -rf /tmp/nx620v_misc_ro_orig; mkdir -p /tmp/nx620v_misc_ro_orig; "
+            "cp -a /var/run/misc/misc_ro/. /tmp/nx620v_misc_ro_orig/ || exit 11; "
+            "mount -t tmpfs -o size=2M tmpfs /var/run/misc/misc_ro || exit 12; "
+            "cp -a /tmp/nx620v_misc_ro_orig/. /var/run/misc/misc_ro/ || exit 13; fi",
+            'mount | grep -q "tmpfs on /var/run/misc/misc_ro" || exit 14',
+            '[ -f /tmp/nx620v_160_t4_primed ] && echo "PRIMED=1" || echo "PRIMED=0"',
+            "echo TMPFS_OK",
+        ],
+        timeout=18.0,
+    )
+    if "TMPFS_OK" not in out_m:
+        raise RuntimeError(f"Falha ao preparar tmpfs seguro (abortado): {out_m.strip()}")
+
+    already_primed = "PRIMED=1" in out_m
+    if reprime or not already_primed:
+        print("[2/3] Executando primer de calibração T4 em RAM (5GePA=0 -> ~463 ms de calibração N9 na SRAM)...")
+        modem.run_shell(
+            [
+                'mount | grep -q "tmpfs on /var/run/misc/misc_ro" || exit 21',
+                "cp /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat /tmp/nx620v_b1.dat.pre_t4",
+                "cp /tmp/nx620v_misc_ro_orig/0x01A40000 /var/run/misc/misc_ro/0x01A40000",
+                "chmod 644 /var/run/misc/misc_ro/0x01A40000",
+                'echo -ne "\\x00" | dd of=/var/run/misc/misc_ro/0x01A40000 bs=1 seek=$((0x196)) conv=notrunc 2>/dev/null',
+                'echo -ne "\\x00" | dd of=/var/run/misc/misc_ro/0x01A40000 bs=1 seek=$((0x197)) conv=notrunc 2>/dev/null',
+                'echo -ne "\\x00" | dd of=/var/run/misc/misc_ro/0x01A40000 bs=1 seek=$((0x198)) conv=notrunc 2>/dev/null',
+                "sed -i 's/^Channel=.*/Channel=36/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
+                "sed -i 's/^VHT_BW=.*/VHT_BW=2/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
+                "sed -i 's/^HT_BW=.*/HT_BW=1/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
+                "sed -i 's/^IEEE80211H=.*/IEEE80211H=0/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
+                "sed -i 's/^DfsEnable=.*/DfsEnable=0/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
+                "/sbin/ifconfig rai6 down 2>/dev/null || true; /sbin/ifconfig rai0 down; sleep 2",
+                "/sbin/ifconfig rai0 up; /sbin/ifconfig rai6 up 2>/dev/null || true; sleep 2",
+            ],
+            timeout=30.0,
+        )
+        trig = []
+        if channel >= 100:
+            trig.append("/usr/sbin/iwpriv rai0 set Channel=100; sleep 2")
+        trig.append("/usr/sbin/iwpriv rai0 set Channel=40; sleep 2")
+        trig.append("touch /tmp/nx620v_160_t4_primed")
+        modem.run_shell(trig, timeout=20.0)
+    else:
+        print("[2/3] Primer T4 já ativo neste boot (use --reprime para forçar nova calibração).")
+
+    print(f"[3/3] Aplicando receita BASE 2 (0x52=0x96, 0x197=0x00, DisableCalFree=1, 4x4, BF ON, TxPower=100%) no CH {channel}...")
+    out_f = modem.run_shell(
+        [
+            'mount | grep -q "tmpfs on /var/run/misc/misc_ro" || exit 31',
+            "[ -f /tmp/nx620v_b1.dat.pre_t4 ] && cp /tmp/nx620v_b1.dat.pre_t4 /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
+            "cp /tmp/nx620v_misc_ro_orig/0x01A40000 /var/run/misc/misc_ro/0x01A40000",
+            "chmod 644 /var/run/misc/misc_ro/0x01A40000",
+            'echo -ne "\\x96" | dd of=/var/run/misc/misc_ro/0x01A40000 bs=1 seek=$((0x52)) conv=notrunc 2>/dev/null',
+            'echo -ne "\\x00" | dd of=/var/run/misc/misc_ro/0x01A40000 bs=1 seek=$((0x197)) conv=notrunc 2>/dev/null',
+            f"sed -i 's/^Channel=.*/Channel={channel}/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
+            "sed -i 's/^VHT_BW=.*/VHT_BW=2/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
+            "sed -i 's/^HT_BW=.*/HT_BW=1/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
+            "sed -i 's/^IEEE80211H=.*/IEEE80211H=1/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
+            "sed -i 's/^DfsEnable=.*/DfsEnable=1/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
+            "grep -q '^DisableCalFree=' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat "
+            "&& sed -i 's/^DisableCalFree=.*/DisableCalFree=1/' /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat "
+            "|| echo 'DisableCalFree=1' >> /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat",
+            "/sbin/ifconfig rai6 down 2>/dev/null || true; /sbin/ifconfig rai0 down; sleep 2",
+            "/sbin/ifconfig rai0 up; /sbin/ifconfig rai6 up 2>/dev/null || true; sleep 3",
+            f"/usr/sbin/iwpriv rai0 set HtBw=1; /usr/sbin/iwpriv rai0 set VhtBw=2; /usr/sbin/iwpriv rai0 set Channel={channel}",
+            "/usr/sbin/iwpriv rai0 e2p 52; /usr/sbin/iwpriv rai0 e2p 190; /usr/sbin/iwpriv rai0 e2p 197",
+        ],
+        timeout=30.0,
+    )
+    print(out_f.strip())
+    cen = 114 if channel >= 100 else 50
+    print(f"OK! 160 MHz BASE 2 aplicado em RAM no canal {channel} (centro {cen}). Aguarde ~65 s de CAC DFS para o beacon subir.")
+
+
 def interactive_menu(args: argparse.Namespace) -> None:
     host, admin_pass = resolve_creds(args, need_admin=True)
     api, modem = build_clients(host, admin_pass, use_api=True)
@@ -448,6 +574,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ssh.add_argument("--lifetime", type=int, default=7200, help="Tempo de vida em segundos (0-7200)")
     p_ssh.add_argument("--restart", action="store_true", help="Reinicia dropbear (0 -> 1)")
 
+    p_w160 = sub.add_parser("wifi-160", help="Ativa/consulta/reverte Wi-Fi 5 GHz 160 MHz (receita BASE 2 em RAM, PER <1%%)")
+    p_w160.add_argument("--channel", type=int, default=36, help="Canal primário 160 MHz (36 [padrão] ou 100)")
+    p_w160.add_argument("--reprime", action="store_true", help="Força re-execução do primer de calibração T4")
+    p_w160.add_argument("--revert", action="store_true", help="Desmonta tmpfs e restaura 5 GHz stock (80 MHz)")
+    p_w160.add_argument("--status", action="store_true", help="Exibe estado atual da EEPROM RAM, T4 e PER do rai0")
+
     return p
 
 
@@ -525,6 +657,14 @@ def main() -> int:
         cmd_monitor(api, modem, args.interval)
     elif args.command == "at":
         print(modem.at(args.at_cmd))
+    elif args.command == "wifi-160":
+        cmd_wifi_160(
+            modem,
+            channel=args.channel,
+            reprime=args.reprime,
+            revert=args.revert,
+            status_only=args.status,
+        )
 
     return 0
 

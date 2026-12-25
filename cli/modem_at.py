@@ -141,6 +141,16 @@ class RG500LModem:
         self.api_client = api_client
         self.timeout = timeout
 
+    def run_shell(self, script_lines: Sequence[str], timeout: Optional[float] = None) -> str:
+        """Executa linhas shell arbitrárias via SSH usando o mesmo transporte autenticado."""
+        prev = self.timeout
+        if timeout is not None:
+            self.timeout = timeout
+        try:
+            return self._run_ssh_script(script_lines)
+        finally:
+            self.timeout = prev
+
     def _run_ssh_script(self, script_lines: Sequence[str], retry_stage: int = 0) -> str:
         script = "\n".join(script_lines) + "\nexit\n"
         askpass_path = None

@@ -45,13 +45,14 @@ O servidor FastAPI (`web/run.py`) escuta por padrão em `http://127.0.0.1:8620` 
 
 | Método e Rota | Descrição |
 |---|---|
-| `GET /api/wifi/state` | Rádios TR-181 (`ra0`/`rai0`), `iwpriv stat`, clientes associados e `driver_5g` (`devinfo` real para detectar 160 MHz). |
-| `POST /api/wifi/radio` | Salva `DEV2_ADT_WIFI_COMMON` (aplica bypass 160 MHz automático quando `operatingChannelBandwidth="160MHz"`). |
+| `GET /api/wifi/state` | Rádios TR-181 (`ra0`/`rai0`), `iwpriv stat` (temp, util, TX/RX PER), clientes associados, `driver_5g` (`devinfo` real) e `base2` (estado do `tmpfs`, primer `T4`, `e2p 52/190/197` e `DisableCalFree`). |
+| `POST /api/wifi/radio` | Salva `DEV2_ADT_WIFI_COMMON` (aplica receita 160 MHz BASE 2 em RAM quando `operatingChannelBandwidth="160MHz"`, e desmonta `tmpfs` ao voltar para 80/40/20 MHz ou desligar 5G). |
 | `POST /api/wifi/ssid` | Altera SSID, senha, modo de segurança (`WPA2`/`WPA3`/`None`), ocultar SSID e isolamento de clientes em `ra0`/`rai0` via `DEV2_ADT_WIFI_COMMON`. |
 | `POST /api/wifi/iwpriv` | Executa `iwpriv <iface> set <param>=<value>`. |
 | `POST /api/wifi/survey?iface=ra0` | Executa `SiteSurvey` e retorna redes + contagem por canal. |
-| `POST /api/wifi/force-160` | Ativa 160 MHz no `rai0` (`HtBw=1`, `VhtBw=2`, `Channel`) e liga o auto-reenforço (`wifi_160_enforce`). |
-| `POST /api/wifi/guard-160` | Liga ou desliga o watchdog de auto-reenforço 160 MHz (`enabled`, `channel`). |
+| `POST /api/wifi/force-160` | Ativa 160 MHz no `rai0` com receita **BASE 2** em RAM (`calibrate_base2=true`, `force_reprime=false`: primer `T4` + `0x197=0x00` + `0x52=0x96` + `DisableCalFree=1`) e liga o auto-reenforço (`wifi_160_enforce`). |
+| `POST /api/wifi/revert-160-ram` | Desliga o Guard 160M, desmonta o `tmpfs` de `/var/run/misc/misc_ro`, zera `DisableCalFree` e recarrega `rai0` com a EEPROM original da flash. |
+| `POST /api/wifi/guard-160` | Liga ou desliga o watchdog de auto-reenforço 160 MHz (`enabled`, `channel`, reaplicando `T4` + `BASE 2` após reboot). |
 | `GET /api/fan/status` / `POST /api/fan/config` | Estado atual e troca de modo (`manual` 0–3, `curve` com histerese, `factory`). |
 
 ## Suítes de Sistema, Rede, Hardware, Comms e Engenharia
@@ -72,7 +73,7 @@ O servidor FastAPI (`web/run.py`) escuta por padrão em `http://127.0.0.1:8620` 
 | `POST /api/suites/boot-reapply/run` | Reaplica imediatamente todos os ajustes runtime salvos no SQLite. |
 | `POST /api/fan/boot-reapply` | Liga ou desliga a reaplicação pós-reboot do modo de cooler (`manual` / `curve`). |
 | `GET/POST /api/suites/boot-all` | Toggle mestre simultâneo para todos os controles de reaplicação pós-boot (Sistema/Hardware, Guard 160 MHz e Cooler). |
-| `POST /api/suites/revert-all` | Reverte todos os mods aplicados (RF/locks/bandas/MIMO 4x4/5G Preferred, Wi-Fi 80 MHz, cooler `factory`, CPU `schedutil`, HWNAT, switch e telemetria) preservando SSID e senha Wi-Fi. |
+| `POST /api/suites/revert-all` | Reverte todos os mods aplicados (RF/locks/bandas/MIMO 4x4/5G Preferred, Wi-Fi 80 MHz + desmontagem do `tmpfs` EEPROM 5 GHz, cooler `factory`, CPU `schedutil`, HWNAT, switch e telemetria) preservando SSID e senha Wi-Fi. |
 | `POST /api/suites/diag` | Executa `ping`, `traceroute` ou `nslookup` sob demanda direto do roteador. |
 | `GET /api/suites/logs` | Lê `dmesg`, `logread` ou `ubus log` com filtro regex opcional. |
 | `POST /api/suites/power` | `rf_cycle`, `airplane_on`, `airplane_off`, `clean_ubus`, `modem_reboot`, `router_reboot`. |

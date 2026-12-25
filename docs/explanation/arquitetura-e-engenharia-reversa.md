@@ -33,7 +33,13 @@ Olhando o `config.bba` do target `NX620v`, a opção de build aparece explicitam
 
 Por causa dessa flag, a camada TR-181 (`DEV2_WIFI_RADIO`) restringe `supportedOperatingChannelBandwidths` a `Auto,20MHz,40MHz,80MHz`.
 
-Já o driver de kernel (`mt_wifi.ko`, compilado a partir do SDK MediaTek) não removeu o suporte: em `mt7915.c` (`chip_cap_mcs_nss_init`), o chip declara `max_nss = 4` e `bw160_max_nss = 2`. Além disso, `wlan_config_get_he_bw()` em `config_he.c` mapeia `VHT_BW_160` automaticamente para `HE_BW_160`, e `mt7915-sku.dat` já traz todas as colunas de potência `BW160` e `RU996X2`. Assim, enviar `HtBw=1` + `VhtBw=2` + canal válido (`36` ou `100`) via `iwpriv rai0 set` ativa 160 MHz real no silício.
+Já o driver de kernel (`mt_wifi.ko`, compilado a partir do SDK MediaTek) não removeu o suporte: em `mt7915.c` (`chip_cap_mcs_nss_init`), o chip declara `max_nss = 4` e `bw160_max_nss = 2`. Além disso, `wlan_config_get_he_bw()` em `config_he.c` mapeia `VHT_BW_160` automaticamente para `HE_BW_160`, e `mt7915-sku.dat` já traz todas as colunas de potência `BW160` e `RU996X2`.
+
+Contudo, análises aprofundadas com logs internos do firmware N9 (`fwlog=0:2` + `fw_dbg=15`) e desmontagem do `mt_wifi.ko` revelaram **por que ativar 160 MHz apenas via `iwpriv` derruba a velocidade de TX para 11–46 Mbps**:
+
+1. **Pre-Cal DPD de fábrica zerada (`0x0e00..0x8000` = `0x00`, `0x0062 = 0x00`)**: a EEPROM 5 GHz em `/var/run/misc/misc_ro/0x01A40000` habilita `5GePA[1]`/`5GeLNA[1]`/`TSSI[2]` (`0x196=0x3f`, `0x197=0x15`, `0x198=0x0d`), mas sem tabelas Pre-Cal de 160 MHz. No boot frio em `BW=3` (duplo sintetizador `Sx[0]+Sx[1]`), o N9 imprime `Bypass load DPD !` e encerra `halPhyCalSwChCal` em 14 ms, deixando a SRAM de calibração TX/DPD descalibrada (98% PER em `HE 160M 1S MCS0`).
+2. **Primer `T4` em RAM**: ao montar `tmpfs` em `/var/run/misc/misc_ro` e zerar temporariamente `0x196–0x198` (`5GePA=0`) por ~5 s durante uma troca de canal em `BW=3`, o N9 executa ~463 ms de autocalibração real nos dois sintetizadores e grava coeficientes válidos na SRAM do silício, que sobrevivem a `ifconfig rai0 down/up`.
+3. **Refinamento BASE 2 (`0x197=0x00` + `0x052=0x96` + `DisableCalFree=1`)**: desligar o loop fechado de `eTSSI` (`0x197=0x00`, que oscila ganho em 160 MHz sem DPD) e impedir o `cal_free_data_get` de sobrescrever `0x052` pelo eFuse (`DisableCalFree=1` + `0x052=0x96` do template `/etc/e2p-5g`) derruba o TX PER de ~4–7% para **0,65% médio** (5/5 rodadas em `2401/2401 Mbps`), mantendo `4×4`, `TxPower=100%`, Beamforming e `SKUCtrl=1` intactos. Veja o passo a passo completo em [Como ativar 160 MHz no Wi-Fi 5 GHz](../how-to/wifi-160mhz-mt7915.md).
 
 ## 4. Por que a ventoinha quase nunca liga sozinha
 

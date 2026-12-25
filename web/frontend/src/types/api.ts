@@ -53,6 +53,16 @@ export interface FanStatus {
   config?: FanConfig;
 }
 
+export interface Wifi160Base2Status {
+  active?: boolean;
+  tmpfs_mounted?: boolean;
+  t4_primed?: boolean;
+  e2p_52?: string;
+  e2p_190?: string;
+  e2p_197?: string;
+  disable_calfree?: boolean;
+}
+
 export interface Wifi160Guard {
   enabled: boolean;
   channel: number;
@@ -61,6 +71,7 @@ export interface Wifi160Guard {
     channel?: number;
     cen_ch?: number;
   };
+  base2?: Wifi160Base2Status;
   reapplied_count?: number;
   last_reapplied_at?: number | null;
   last_reapply_reason?: string;
@@ -199,8 +210,8 @@ export interface TelemetryData {
     ports?: Record<string, { up?: boolean }>;
   };
   wifi_live?: {
-    ra0?: { temp_c?: number | null; util_pct?: number | null; rx_per?: number | null };
-    rai0?: { temp_c?: number | null; util_pct?: number | null; rx_per?: number | null };
+    ra0?: { temp_c?: number | null; util_pct?: number | null; tx_per?: number | null; rx_per?: number | null };
+    rai0?: { temp_c?: number | null; util_pct?: number | null; tx_per?: number | null; rx_per?: number | null };
   };
   web?: {
     device?: {

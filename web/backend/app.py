@@ -497,6 +497,8 @@ class WifiIwprivReq(BaseModel):
 class WifiForce160Req(BaseModel):
     channel: int = 36
     enable_guard: bool = True
+    calibrate_base2: bool = True
+    force_reprime: bool = False
 
 
 class WifiGuard160Req(BaseModel):
@@ -917,7 +919,22 @@ async def wifi_survey(iface: str = Query(default="ra0")):
 
 @app.post("/api/wifi/force-160", dependencies=[Depends(check_pin)])
 async def wifi_force_160(req: WifiForce160Req):
-    return await asyncio.to_thread(wifi_svc.apply_160mhz_live, req.channel, req.enable_guard, "manual")
+    return await asyncio.to_thread(
+        wifi_svc.apply_160mhz_live,
+        req.channel,
+        req.enable_guard,
+        "manual",
+        req.calibrate_base2,
+        req.force_reprime,
+    )
+
+
+@app.post("/api/wifi/revert-160-ram", dependencies=[Depends(check_pin)])
+async def wifi_revert_160_ram():
+    wifi_svc.set_160_guard(False)
+    res = await asyncio.to_thread(wifi_svc.restore_stock_5g_eeprom, True)
+    res["guard"] = wifi_svc.get_guard_status()
+    return res
 
 
 @app.post("/api/wifi/guard-160", dependencies=[Depends(check_pin)])
@@ -1220,10 +1237,14 @@ def _revert_all_mods() -> Dict[str, Any]:
                     wifi_errors.append(f"stack {stack}: {wres.get('error')}")
             except Exception as exc:
                 wifi_errors.append(f"stack {stack}: {exc}")
+        try:
+            wifi_svc.restore_stock_5g_eeprom(reload_iface=True)
+        except Exception as exc:
+            wifi_errors.append(f"restore_5g_eeprom: {exc}")
         ssh_bridge.run_shell("/usr/sbin/iwpriv rai0 set HtBw=1; /usr/sbin/iwpriv rai0 set VhtBw=1", timeout=10.0)
         steps["wifi"] = {
             "ok": len(wifi_errors) == 0,
-            "detail": "2.4G/5G ligados, 5G em 80 MHz padrão (SSID, senha e TxP preservados)",
+            "detail": "2.4G/5G ligados, 5G em 80 MHz padrão e tmpfs EEPROM desmontado (SSID, senha e TxP preservados)",
             **({"warnings": wifi_errors} if wifi_errors else {}),
         }
     except Exception as exc:
