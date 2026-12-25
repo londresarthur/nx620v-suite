@@ -52,6 +52,7 @@ from .rf_calc import (
     nrarfcn_to_bands,
 )
 from .ssh_session import PersistentSSHBridge, SSHError, UbusListenerThread
+from . import speedtest_service
 from .starlink_service import StarlinkHunterService
 from .system_suites import SystemSuitesService
 from .terminal_service import handle_terminal_websocket
@@ -533,6 +534,14 @@ class WifiDiagReq(BaseModel):
     redact_mac: bool = False
     load_url: str = ""
     client_note: str = ""
+    use_lan_speedtest: bool = False
+
+
+class WifiSpeedtestReq(BaseModel):
+    duration_secs: int = 5
+    streams: int = 4
+    mode: str = "both"  # both | dl | ul
+    iface: str = "rai0"
 
 
 class CpuGovReq(BaseModel):
@@ -991,7 +1000,26 @@ async def wifi_diagnostic(req: WifiDiagReq):
             req.redact_mac,
             req.load_url,
             req.client_note,
+            req.use_lan_speedtest,
         )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/wifi/speedtest", dependencies=[Depends(check_pin)])
+async def wifi_lan_speedtest(req: WifiSpeedtestReq):
+    try:
+        def _exec():
+            return speedtest_service.run_lan_speedtest(
+                host=ssh_bridge.host,
+                run_shell_fn=lambda cmd, timeout=10.0: ssh_bridge.run_shell(cmd, timeout=timeout, retry=True),
+                duration_secs=req.duration_secs,
+                streams=req.streams,
+                mode=req.mode,
+                iface=req.iface,
+            )
+
+        return await asyncio.to_thread(_exec)
     except ValueError as e:
         raise HTTPException(400, str(e))
 

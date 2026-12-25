@@ -38,6 +38,7 @@ import VisibilityRoundedIcon from '@mui/icons-material/VisibilityRounded';
 import VisibilityOffRoundedIcon from '@mui/icons-material/VisibilityOffRounded';
 import RefreshRoundedIcon from '@mui/icons-material/RefreshRounded';
 import FileDownloadRoundedIcon from '@mui/icons-material/FileDownloadRounded';
+import SpeedRoundedIcon from '@mui/icons-material/SpeedRounded';
 import {
   Chart as ChartJS,
   BarElement,
@@ -173,13 +174,40 @@ export const WifiPage: React.FC = () => {
 
   const [diagOpen, setDiagOpen] = useState(false);
   const [diagLoading, setDiagLoading] = useState(false);
-  const [diagLoadSecs, setDiagLoadSecs] = useState<number>(0);
+  const [diagMode, setDiagMode] = useState<'lan_5' | 'lan_10' | 'instant' | 'manual_5' | 'manual_10'>('lan_5');
   const [diagIncludeSurvey, setDiagIncludeSurvey] = useState(true);
   const [diagRedactSsid, setDiagRedactSsid] = useState(false);
   const [diagRedactMac, setDiagRedactMac] = useState(false);
   const [diagLoadUrl, setDiagLoadUrl] = useState('');
   const [diagNote, setDiagNote] = useState('');
   const [diagResult, setDiagResult] = useState<Record<string, any> | null>(null);
+
+  const [spdOpen, setSpdOpen] = useState(false);
+  const [spdLoading, setSpdLoading] = useState(false);
+  const [spdMode, setSpdMode] = useState<'both' | 'dl' | 'ul'>('both');
+  const [spdSecs, setSpdSecs] = useState<number>(5);
+  const [spdStreams, setSpdStreams] = useState<number>(4);
+  const [spdResult, setSpdResult] = useState<Record<string, any> | null>(null);
+
+  const runLanSpeedtest = async () => {
+    setSpdLoading(true);
+    try {
+      const res = await apiFetch<Record<string, any>>('/api/wifi/speedtest', {
+        method: 'POST',
+        body: JSON.stringify({
+          duration_secs: spdSecs,
+          streams: spdStreams,
+          mode: spdMode,
+          iface: 'rai0',
+        }),
+      });
+      setSpdResult(res);
+    } catch (e) {
+      notify((e as Error).message, 'error');
+    } finally {
+      setSpdLoading(false);
+    }
+  };
 
   const downloadDiagJson = (bundle: Record<string, any>) => {
     const filename = String(bundle.filename || 'nx620v_wifi_diag.json');
@@ -197,15 +225,24 @@ export const WifiPage: React.FC = () => {
   const runWifiDiagnostic = async () => {
     setDiagLoading(true);
     try {
+      const useLan = diagMode === 'lan_5' || diagMode === 'lan_10';
+      const loadSecs =
+        diagMode === 'lan_5' || diagMode === 'manual_5'
+          ? 5
+          : diagMode === 'lan_10' || diagMode === 'manual_10'
+            ? 10
+            : 0;
+      const isManual = diagMode === 'manual_5' || diagMode === 'manual_10';
       const res = await apiFetch<Record<string, any>>('/api/wifi/diagnostic', {
         method: 'POST',
         body: JSON.stringify({
-          load_secs: diagLoadSecs,
+          load_secs: loadSecs,
           include_survey: diagIncludeSurvey,
           redact_ssid: diagRedactSsid,
           redact_mac: diagRedactMac,
-          load_url: diagLoadSecs > 0 ? diagLoadUrl.trim() : '',
+          load_url: isManual ? diagLoadUrl.trim() : '',
           client_note: diagNote.trim(),
+          use_lan_speedtest: useLan,
         }),
       });
       setDiagResult(res);
@@ -548,6 +585,14 @@ export const WifiPage: React.FC = () => {
   return (
     <Stack spacing={2}>
       <Stack direction="row" spacing={1} justifyContent="flex-end" flexWrap="wrap" useFlexGap>
+        <Button
+          size="small"
+          variant="outlined"
+          startIcon={<SpeedRoundedIcon />}
+          onClick={() => setSpdOpen(true)}
+        >
+          {t('wifi.spdBtn')}
+        </Button>
         <Button
           size="small"
           variant="outlined"
@@ -1134,17 +1179,19 @@ export const WifiPage: React.FC = () => {
               <InputLabel>{t('wifi.diagModeLabel')}</InputLabel>
               <Select
                 label={t('wifi.diagModeLabel')}
-                value={diagLoadSecs}
+                value={diagMode}
                 disabled={diagLoading}
-                onChange={(e) => setDiagLoadSecs(Number(e.target.value))}
+                onChange={(e) => setDiagMode(e.target.value as 'lan_5' | 'lan_10' | 'instant' | 'manual_5' | 'manual_10')}
               >
-                <MenuItem value={0}>{t('wifi.diagModeInstant')}</MenuItem>
-                <MenuItem value={5}>{t('wifi.diagModeLoad5')}</MenuItem>
-                <MenuItem value={10}>{t('wifi.diagModeLoad10')}</MenuItem>
+                <MenuItem value="lan_5">{t('wifi.diagModeLan5')}</MenuItem>
+                <MenuItem value="lan_10">{t('wifi.diagModeLan10')}</MenuItem>
+                <MenuItem value="instant">{t('wifi.diagModeInstant')}</MenuItem>
+                <MenuItem value="manual_5">{t('wifi.diagModeLoad5')}</MenuItem>
+                <MenuItem value="manual_10">{t('wifi.diagModeLoad10')}</MenuItem>
               </Select>
             </FormControl>
 
-            {diagLoadSecs > 0 && (
+            {(diagMode === 'manual_5' || diagMode === 'manual_10') && (
               <TextField
                 size="small"
                 fullWidth
@@ -1228,6 +1275,19 @@ export const WifiPage: React.FC = () => {
                   {diagResult.clients_and_load?.stat_post?.tx_per_pct !== undefined && (
                     <Chip size="small" label={`TX PER ${diagResult.clients_and_load.stat_post.tx_per_pct}%`} />
                   )}
+                  {diagResult.clients_and_load?.load_window?.lan_speedtest?.mbps !== undefined && (
+                    <Chip
+                      size="small"
+                      color="primary"
+                      label={`LAN ${diagResult.clients_and_load.load_window.lan_speedtest.mbps} Mbps`}
+                    />
+                  )}
+                  {diagResult.clients_and_load?.load_window?.lan_speedtest?.ping?.median_ms !== undefined && (
+                    <Chip
+                      size="small"
+                      label={`Ping ${diagResult.clients_and_load.load_window.lan_speedtest.ping.median_ms} ms`}
+                    />
+                  )}
                   {diagResult.clients_and_load?.load_window?.http_load?.mbps !== undefined && (
                     <Chip
                       size="small"
@@ -1273,6 +1333,173 @@ export const WifiPage: React.FC = () => {
             onClick={runWifiDiagnostic}
           >
             {diagLoading ? t('wifi.diagCollecting') : t('wifi.diagCollect')}
+          </Button>
+        </DialogActions>
+      </Dialog>
+      <Dialog open={spdOpen} onClose={() => !spdLoading && setSpdOpen(false)} maxWidth="sm" fullWidth>
+        <DialogTitle>{t('wifi.spdTitle')}</DialogTitle>
+        <DialogContent dividers>
+          <Stack spacing={2}>
+            <Alert severity="info" variant="outlined">
+              {t('wifi.spdInfo')}
+            </Alert>
+
+            <Grid container spacing={1.5}>
+              <Grid size={{ xs: 12, sm: 6 }}>
+                <FormControl size="small" fullWidth>
+                  <InputLabel>{t('wifi.spdDirection')}</InputLabel>
+                  <Select
+                    label={t('wifi.spdDirection')}
+                    value={spdMode}
+                    disabled={spdLoading}
+                    onChange={(e) => setSpdMode(e.target.value as 'both' | 'dl' | 'ul')}
+                  >
+                    <MenuItem value="both">{t('wifi.spdBoth')}</MenuItem>
+                    <MenuItem value="dl">{t('wifi.spdDlOnly')}</MenuItem>
+                    <MenuItem value="ul">{t('wifi.spdUlOnly')}</MenuItem>
+                  </Select>
+                </FormControl>
+              </Grid>
+              <Grid size={{ xs: 6, sm: 3 }}>
+                <FormControl size="small" fullWidth>
+                  <InputLabel>{t('wifi.spdDuration')}</InputLabel>
+                  <Select
+                    label={t('wifi.spdDuration')}
+                    value={spdSecs}
+                    disabled={spdLoading}
+                    onChange={(e) => setSpdSecs(Number(e.target.value))}
+                  >
+                    <MenuItem value={5}>5 s</MenuItem>
+                    <MenuItem value={10}>10 s</MenuItem>
+                  </Select>
+                </FormControl>
+              </Grid>
+              <Grid size={{ xs: 6, sm: 3 }}>
+                <FormControl size="small" fullWidth>
+                  <InputLabel>{t('wifi.spdStreams')}</InputLabel>
+                  <Select
+                    label={t('wifi.spdStreams')}
+                    value={spdStreams}
+                    disabled={spdLoading}
+                    onChange={(e) => setSpdStreams(Number(e.target.value))}
+                  >
+                    <MenuItem value={1}>1</MenuItem>
+                    <MenuItem value={4}>4</MenuItem>
+                    <MenuItem value={8}>8</MenuItem>
+                  </Select>
+                </FormControl>
+              </Grid>
+            </Grid>
+
+            {spdResult && (
+              <Stack spacing={1.25}>
+                <Grid container spacing={1.25}>
+                  {spdResult.ping && (
+                    <Grid size={{ xs: 12, sm: 4 }}>
+                      <Box
+                        sx={{
+                          p: 1.5,
+                          borderRadius: 2,
+                          bgcolor: theme.m3.surfaceContainerLow,
+                          border: `1px solid ${theme.m3.outlineVariant}`,
+                        }}
+                      >
+                        <Typography variant="caption" color="text.secondary">
+                          {t('wifi.spdPing')}
+                        </Typography>
+                        <Typography variant="h6" sx={{ fontFamily: theme.m3.monoFont, fontWeight: 700 }}>
+                          {spdResult.ping.median_ms} ms
+                        </Typography>
+                        <Typography variant="caption" color="text.secondary" sx={{ fontFamily: theme.m3.monoFont }}>
+                          min {spdResult.ping.min_ms} · max {spdResult.ping.max_ms}
+                        </Typography>
+                      </Box>
+                    </Grid>
+                  )}
+                  {spdResult.download && (
+                    <Grid size={{ xs: 12, sm: spdResult.upload ? 4 : 8 }}>
+                      <Box
+                        sx={{
+                          p: 1.5,
+                          borderRadius: 2,
+                          bgcolor: theme.m3.primaryContainer,
+                          color: theme.m3.onPrimaryContainer,
+                        }}
+                      >
+                        <Typography variant="caption" sx={{ opacity: 0.85 }}>
+                          {t('wifi.spdDownload')}
+                        </Typography>
+                        <Typography variant="h6" sx={{ fontFamily: theme.m3.monoFont, fontWeight: 700 }}>
+                          {spdResult.download.mbps} Mbps
+                        </Typography>
+                        <Typography variant="caption" sx={{ fontFamily: theme.m3.monoFont, opacity: 0.9 }}>
+                          PER {spdResult.download.delta_tx_per_pct ?? '-'}% · {spdResult.download.bytes_per_mpdu ?? '-'} B/MPDU · CPU{' '}
+                          {spdResult.download.cpu_busy_pct ?? '-'}%
+                        </Typography>
+                      </Box>
+                    </Grid>
+                  )}
+                  {spdResult.upload && (
+                    <Grid size={{ xs: 12, sm: spdResult.download ? 4 : 8 }}>
+                      <Box
+                        sx={{
+                          p: 1.5,
+                          borderRadius: 2,
+                          bgcolor: theme.m3.tertiaryContainer,
+                          color: theme.m3.onTertiaryContainer,
+                        }}
+                      >
+                        <Typography variant="caption" sx={{ opacity: 0.85 }}>
+                          {t('wifi.spdUpload')}
+                        </Typography>
+                        <Typography variant="h6" sx={{ fontFamily: theme.m3.monoFont, fontWeight: 700 }}>
+                          {spdResult.upload.mbps} Mbps
+                        </Typography>
+                        <Typography variant="caption" sx={{ fontFamily: theme.m3.monoFont, opacity: 0.9 }}>
+                          RX PER {spdResult.upload.delta_rx_per_pct ?? '-'}% · CPU {spdResult.upload.cpu_busy_pct ?? '-'}% ·{' '}
+                          {spdResult.upload.temp_c ?? '-'}°C
+                        </Typography>
+                      </Box>
+                    </Grid>
+                  )}
+                </Grid>
+
+                {Array.isArray(spdResult.sta_clients) && spdResult.sta_clients.length > 0 && (
+                  <Box
+                    sx={{
+                      p: 1.25,
+                      borderRadius: 2,
+                      bgcolor: theme.m3.surfaceContainerLow,
+                      border: `1px solid ${theme.m3.outlineVariant}`,
+                    }}
+                  >
+                    <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600 }}>
+                      {t('wifi.spdClientMid')}:
+                    </Typography>
+                    {spdResult.sta_clients.map((c: any, idx: number) => (
+                      <Typography key={idx} variant="caption" display="block" sx={{ fontFamily: theme.m3.monoFont, mt: 0.25 }}>
+                        {c.mac} · {c.tx_bw}/{c.rx_bw} · MCS {c.tx_mcs}/{c.rx_mcs} · PHY {c.tx_phy_mbps}/{c.rx_phy_mbps} Mbps · RSSI{' '}
+                        {c.rssi_chains}
+                      </Typography>
+                    ))}
+                  </Box>
+                )}
+              </Stack>
+            )}
+          </Stack>
+        </DialogContent>
+        <DialogActions>
+          <Button size="small" disabled={spdLoading} onClick={() => setSpdOpen(false)}>
+            {t('wifi.diagClose')}
+          </Button>
+          <Button
+            size="small"
+            variant="contained"
+            disabled={spdLoading}
+            startIcon={spdLoading ? <CircularProgress size={14} color="inherit" /> : <SpeedRoundedIcon />}
+            onClick={runLanSpeedtest}
+          >
+            {spdLoading ? t('wifi.spdRunning') : t('wifi.spdStart')}
           </Button>
         </DialogActions>
       </Dialog>

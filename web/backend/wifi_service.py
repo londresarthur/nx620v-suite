@@ -30,6 +30,7 @@ import uuid
 from typing import Any, Dict, List, Optional
 
 from .db import AppDatabase
+from . import speedtest_service
 from .ssh_session import PersistentSSHBridge
 from .tplink_api import TPLinkGDPRClient, _sync_radios_from_adt
 
@@ -1279,11 +1280,14 @@ class WifiEngineeringService:
         redact_mac: bool = False,
         load_url: str = "",
         client_note: str = "",
+        use_lan_speedtest: bool = False,
     ) -> Dict[str, Any]:
         """Coleta snapshot completo e sanitizado (sem senhas/PSK) do Wi-Fi 5 GHz / 160 MHz para análise remota."""
         secs = max(0, min(15, int(load_secs or 0)))
+        if use_lan_speedtest and secs <= 0:
+            secs = 5
         clean_url = (load_url or "").strip()
-        if clean_url:
+        if clean_url and not use_lan_speedtest:
             parsed_url = urllib.parse.urlparse(clean_url)
             if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
                 raise ValueError("load_url inválida: informe uma URL http:// ou https:// válida.")
@@ -1377,31 +1381,70 @@ class WifiEngineeringService:
             mib_raw = self._dmesg_after_mark("/usr/sbin/iwpriv rai0 show mibinfo >/dev/null 2>&1", tail_lines=220)
             mib_parsed = parse_mibinfo_band0(mib_raw)
 
-            # --- BLOCO 4: Clientes e telemetria sob carga (instantânea ou janela de N segundos) ---
-            stat_pre_raw = self.ssh.run_shell("/usr/sbin/iwpriv rai0 stat 2>&1", timeout=8.0, retry=True)
-            stat_pre = parse_iwpriv_stat(stat_pre_raw)
-            cpu_pre = self._read_cpu_jiffies()
-
+            # --- BLOCO 4: Clientes e telemetria sob carga (instantânea, passiva, HTTP ou Speedtest LAN) ---
+            lan_speed_result: Optional[Dict[str, Any]] = None
             http_load_result: Optional[Dict[str, Any]] = None
             stainfo_raw = ""
-            if secs > 0:
-                if clean_url:
-                    http_load_result, stainfo_raw = self._run_http_load_and_sample_sta(clean_url, secs)
+
+            if use_lan_speedtest:
+                def _ssh_exec(cmd: str, timeout: float = 10.0) -> str:
+                    return self.ssh.run_shell(cmd, timeout=timeout, retry=True)
+
+                speedtest_service.deploy_speedd(_ssh_exec)
+                speedtest_service.start_speedd(_ssh_exec, bind_ip=self.ssh.host, port=speedtest_service.DEFAULT_SPEEDD_PORT, idle_secs=max(60, secs * 3 + 30))
+                try:
+                    ping_res = speedtest_service.measure_lan_ping(self.ssh.host, port=speedtest_service.DEFAULT_SPEEDD_PORT, count=5)
+                    stat_pre_raw = self.ssh.run_shell("/usr/sbin/iwpriv rai0 stat 2>&1", timeout=8.0, retry=True)
+                    stat_pre = parse_iwpriv_stat(stat_pre_raw)
+                    cpu_pre = self._read_cpu_jiffies()
+
+                    burst = speedtest_service.run_tcp_burst(
+                        self.ssh.host,
+                        speedtest_service.DEFAULT_SPEEDD_PORT,
+                        "dl",
+                        secs=secs,
+                        streams=4,
+                        on_midpoint=lambda: self._dmesg_after_mark(
+                            "/usr/sbin/iwpriv rai0 show stainfo >/dev/null 2>&1", tail_lines=160, wait_s=0.2
+                        ),
+                    )
+                    stainfo_raw = burst.get("midpoint") if isinstance(burst.get("midpoint"), str) else ""
+                    lan_speed_result = {
+                        "ping": ping_res,
+                        "streams": burst["streams"],
+                        "elapsed_sec": burst["elapsed_sec"],
+                        "bytes": burst["bytes"],
+                        "mbps": burst["mbps"],
+                        "errors": burst["errors"],
+                    }
+                    stat_post_raw = self.ssh.run_shell("/usr/sbin/iwpriv rai0 stat 2>&1", timeout=8.0, retry=True)
+                    stat_post = parse_iwpriv_stat(stat_post_raw)
+                    cpu_post = self._read_cpu_jiffies()
+                finally:
+                    speedtest_service.stop_speedd(_ssh_exec)
+            else:
+                stat_pre_raw = self.ssh.run_shell("/usr/sbin/iwpriv rai0 stat 2>&1", timeout=8.0, retry=True)
+                stat_pre = parse_iwpriv_stat(stat_pre_raw)
+                cpu_pre = self._read_cpu_jiffies()
+
+                if secs > 0:
+                    if clean_url:
+                        http_load_result, stainfo_raw = self._run_http_load_and_sample_sta(clean_url, secs)
+                    else:
+                        half = max(0.5, secs / 2.0)
+                        time.sleep(half)
+                        stainfo_raw = self._dmesg_after_mark(
+                            "/usr/sbin/iwpriv rai0 show stainfo >/dev/null 2>&1", tail_lines=160, wait_s=0.2
+                        )
+                        time.sleep(max(0.5, secs - half))
                 else:
-                    half = max(0.5, secs / 2.0)
-                    time.sleep(half)
                     stainfo_raw = self._dmesg_after_mark(
                         "/usr/sbin/iwpriv rai0 show stainfo >/dev/null 2>&1", tail_lines=160, wait_s=0.2
                     )
-                    time.sleep(max(0.5, secs - half))
-            else:
-                stainfo_raw = self._dmesg_after_mark(
-                    "/usr/sbin/iwpriv rai0 show stainfo >/dev/null 2>&1", tail_lines=160, wait_s=0.2
-                )
 
-            stat_post_raw = self.ssh.run_shell("/usr/sbin/iwpriv rai0 stat 2>&1", timeout=8.0, retry=True)
-            stat_post = parse_iwpriv_stat(stat_post_raw)
-            cpu_post = self._read_cpu_jiffies()
+                stat_post_raw = self.ssh.run_shell("/usr/sbin/iwpriv rai0 stat 2>&1", timeout=8.0, retry=True)
+                stat_post = parse_iwpriv_stat(stat_post_raw)
+                cpu_post = self._read_cpu_jiffies()
 
             sta_clients = parse_stainfo_5g(stainfo_raw, redact_mac=redact_mac)
             amsdu_raw = self._dmesg_after_mark("/usr/sbin/iwpriv rai0 show amsduinfo >/dev/null 2>&1", tail_lines=120)
@@ -1430,12 +1473,17 @@ class WifiEngineeringService:
             d_tx_per = round(100.0 * d_tx_fail / (d_tx_ok + d_tx_fail), 2) if (d_tx_ok + d_tx_fail) > 0 else None
             d_rx_per = round(100.0 * d_rx_crc / (d_rx_ok + d_rx_crc), 2) if (d_rx_ok + d_rx_crc) > 0 else None
             bytes_per_mpdu = None
-            if http_load_result and http_load_result.get("bytes", 0) > 0 and d_tx_ok > 0:
-                bytes_per_mpdu = round(http_load_result["bytes"] / d_tx_ok, 1)
+            active_load = lan_speed_result or http_load_result
+            if active_load and active_load.get("bytes", 0) > 0 and d_tx_ok > 0:
+                bytes_per_mpdu = round(active_load["bytes"] / d_tx_ok, 1)
 
             load_window = {
                 "duration_secs": secs,
-                "mode": "http_burst" if (secs > 0 and clean_url) else ("passive_window" if secs > 0 else "instant_snapshot"),
+                "mode": (
+                    "lan_speedtest"
+                    if use_lan_speedtest
+                    else ("http_burst" if (secs > 0 and clean_url) else ("passive_window" if secs > 0 else "instant_snapshot"))
+                ),
                 "delta_tx_ok": d_tx_ok,
                 "delta_tx_fail": d_tx_fail,
                 "delta_tx_per_pct": d_tx_per,
@@ -1444,6 +1492,7 @@ class WifiEngineeringService:
                 "delta_rx_per_pct": d_rx_per,
                 "cpu_busy_pct": _calc_cpu_busy_pct(cpu_pre, cpu_post),
                 "bytes_per_mpdu": bytes_per_mpdu,
+                "lan_speedtest": lan_speed_result,
                 "http_load": http_load_result,
             }
 
@@ -1741,6 +1790,9 @@ def build_wifi_diag_hints(bundle: Dict[str, Any]) -> List[str]:
         hints.append("Rádio está em RD_SILENCE_MODE (CAC DFS de 65s em andamento).")
     if lw.get("delta_tx_per_pct") is not None and lw["delta_tx_per_pct"] > 5.0:
         hints.append(f"TX PER elevado sob carga ({lw['delta_tx_per_pct']}%).")
+    ls = lw.get("lan_speedtest")
+    if d5.get("is_160mhz") and isinstance(ls, dict) and isinstance(ls.get("mbps"), (int, float)) and ls["mbps"] < 850:
+        hints.append(f"Speedtest LAN em 160 MHz abaixo do esperado ({ls['mbps']} Mbps) — verificar MCS/RSSI, canal e interferência.")
     for sta in cl.get("sta_clients", []):
         if d5.get("is_160mhz") and sta.get("tx_bw") and sta["tx_bw"] != "160M":
             hints.append(f"Cliente {sta.get('mac')} negociando {sta['tx_bw']} em vez de 160M.")

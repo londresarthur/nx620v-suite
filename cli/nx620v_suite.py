@@ -14,6 +14,7 @@ import argparse
 import concurrent.futures
 from datetime import datetime, timezone
 import getpass
+import importlib.util
 import json
 import os
 import re
@@ -722,6 +723,9 @@ def _diag_build_hints(bundle: Dict[str, Any]) -> List[str]:
         hints.append("Rádio está em RD_SILENCE_MODE (CAC DFS de 65s em andamento).")
     if lw.get("delta_tx_per_pct") is not None and lw["delta_tx_per_pct"] > 5.0:
         hints.append(f"TX PER elevado sob carga ({lw['delta_tx_per_pct']}%).")
+    ls = lw.get("lan_speedtest")
+    if d5.get("is_160mhz") and isinstance(ls, dict) and isinstance(ls.get("mbps"), (int, float)) and ls["mbps"] < 850:
+        hints.append(f"Speedtest LAN em 160 MHz abaixo do esperado ({ls['mbps']} Mbps) — verificar MCS/RSSI, canal e interferência.")
     for sta in cl.get("sta_clients", []):
         if d5.get("is_160mhz") and sta.get("tx_bw") and sta["tx_bw"] != "160M":
             hints.append(f"Cliente {sta.get('mac')} negociando {sta['tx_bw']} em vez de 160M.")
@@ -741,6 +745,62 @@ def _diag_build_hints(bundle: Dict[str, Any]) -> List[str]:
     return hints
 
 
+def _load_speedtest_mod():
+    mod_path = Path(__file__).resolve().parent.parent / "web" / "backend" / "speedtest_service.py"
+    if not mod_path.is_file():
+        raise RuntimeError(f"Módulo speedtest_service.py não encontrado em {mod_path}")
+    spec = importlib.util.spec_from_file_location("_nx_speedtest_service", str(mod_path))
+    if not spec or not spec.loader:
+        raise RuntimeError("Não foi possível carregar speedtest_service.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def cmd_wifi_speedtest(
+    modem: RG500LModem,
+    host: str,
+    secs: int = 5,
+    streams: int = 4,
+    mode: str = "both",
+    iface: str = "rai0",
+) -> Dict[str, Any]:
+    """Executa Speedtest LAN (PC <-> NX620v) subindo nx_speedd sob demanda na RAM."""
+    spd = _load_speedtest_mod()
+    print(f"Iniciando Speedtest LAN ({mode.upper()}, {secs}s, {streams} fluxos) contra {host} ({iface})...")
+    res = spd.run_lan_speedtest(
+        host=host,
+        run_shell_fn=lambda cmd, timeout=10.0: modem.run_shell([cmd], timeout=timeout),
+        duration_secs=secs,
+        streams=streams,
+        mode=mode,
+        iface=iface,
+    )
+    ping = res.get("ping") or {}
+    print(f"\n=== Speedtest LAN PC <-> {host} ({iface}) ===")
+    print(f"  Ping LAN  : {ping.get('median_ms', '-')} ms (min {ping.get('min_ms', '-')} / max {ping.get('max_ms', '-')} ms)")
+    dl = res.get("download")
+    if dl:
+        print(
+            f"  Download  : {dl['mbps']} Mbps ({dl['bytes'] / 1e6:.1f} MB / {dl['elapsed_sec']}s) | "
+            f"TX PER={dl.get('delta_tx_per_pct', '-')}% | {dl.get('bytes_per_mpdu', '-')} B/MPDU | "
+            f"CPU={dl.get('cpu_busy_pct', '-')}% | {dl.get('temp_c', '-')}°C"
+        )
+    ul = res.get("upload")
+    if ul:
+        print(
+            f"  Upload    : {ul['mbps']} Mbps ({ul['bytes'] / 1e6:.1f} MB / {ul['elapsed_sec']}s) | "
+            f"RX PER={ul.get('delta_rx_per_pct', '-')}% | CPU={ul.get('cpu_busy_pct', '-')}% | {ul.get('temp_c', '-')}°C"
+        )
+    for sta in res.get("sta_clients") or []:
+        print(
+            f"  Cliente   : {sta.get('mac')} | {sta.get('tx_bw')}/{sta.get('rx_bw')} | "
+            f"MCS {sta.get('tx_mcs')}/{sta.get('rx_mcs')} | PHY {sta.get('tx_phy_mbps')}/{sta.get('rx_phy_mbps')} Mbps | "
+            f"RSSI {sta.get('rssi_chains')}"
+        )
+    return res
+
+
 def cmd_wifi_diag(
     modem: RG500LModem,
     output: Optional[str] = None,
@@ -750,11 +810,15 @@ def cmd_wifi_diag(
     redact_mac: bool = False,
     load_url: str = "",
     note: str = "",
+    use_lan_speedtest: bool = False,
+    host: str = "192.168.1.1",
 ) -> Path:
     """Coleta pacote JSON sanitizado (sem senhas/PSK) de diagnóstico Wi-Fi 5 GHz / 160 MHz."""
     secs = max(0, min(15, int(load_secs or 0)))
+    if use_lan_speedtest and secs <= 0:
+        secs = 5
     clean_url = (load_url or "").strip()
-    if clean_url:
+    if clean_url and not use_lan_speedtest:
         p_url = urllib.parse.urlparse(clean_url)
         if p_url.scheme not in ("http", "https") or not p_url.netloc:
             raise ValueError("load_url inválida: informe uma URL http:// ou https:// válida.")
@@ -841,56 +905,86 @@ def cmd_wifi_diag(
     mib_raw = _dmesg_mark("/usr/sbin/iwpriv rai0 show mibinfo >/dev/null 2>&1", tail_n=220)
     mib_parsed = _diag_parse_mib(mib_raw)
 
-    stat_pre = _diag_parse_stat(modem.run_shell(["/usr/sbin/iwpriv rai0 stat 2>&1"], timeout=8.0))
-    cpu_pre = _cpu_jiffies()
+    lan_speed_res: Optional[Dict[str, Any]] = None
     http_res: Optional[Dict[str, Any]] = None
-    if secs > 0 and clean_url:
-        print(f"Executando rajada HTTP ({secs}s, 4 fluxos) contra {urllib.parse.urlparse(clean_url).netloc}...")
-        stop_at = time.perf_counter() + float(secs)
-        t0 = time.perf_counter()
-
-        def _worker() -> tuple[int, str]:
-            tot, err = 0, ""
-            while time.perf_counter() < stop_at:
-                try:
-                    req = urllib.request.Request(clean_url, headers={"User-Agent": "nx620v-suite-diag/1.0"})
-                    with urllib.request.urlopen(req, timeout=max(4.0, float(secs))) as resp:
-                        while time.perf_counter() < stop_at:
-                            chunk = resp.read(131072)
-                            if not chunk:
-                                break
-                            tot += len(chunk)
-                except Exception as exc:
-                    err = str(exc)
-                    break
-            return tot, err
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-            futs = [ex.submit(_worker) for _ in range(4)]
-            time.sleep(max(0.5, secs / 2.0))
-            stainfo_raw = _dmesg_mark("/usr/sbin/iwpriv rai0 show stainfo >/dev/null 2>&1", tail_n=160, wait_s=0.2)
-            results = [f.result() for f in futs]
-        elapsed = max(0.01, time.perf_counter() - t0)
-        tot_b = sum(r[0] for r in results)
-        http_res = {
-            "url_host": urllib.parse.urlparse(clean_url).netloc,
-            "streams": 4,
-            "elapsed_sec": round(elapsed, 2),
-            "bytes": tot_b,
-            "mbps": round(tot_b * 8.0 / (elapsed * 1e6), 1),
-            "errors": [r[1] for r in results if r[1]][:4],
-        }
-    elif secs > 0:
-        print(f"Janela de observação ativa ({secs}s) — rode seu Speedtest/OpenSpeedTest agora...")
-        half = max(0.5, secs / 2.0)
-        time.sleep(half)
-        stainfo_raw = _dmesg_mark("/usr/sbin/iwpriv rai0 show stainfo >/dev/null 2>&1", tail_n=160, wait_s=0.2)
-        time.sleep(max(0.5, secs - half))
+    stainfo_raw = ""
+    if use_lan_speedtest:
+        spd = _load_speedtest_mod()
+        print(f"Executando Speedtest LAN integrado ({secs}s, 4 fluxos TCP) contra {host}...")
+        _exec = lambda cmd, timeout=10.0: modem.run_shell([cmd], timeout=timeout)
+        spd.deploy_speedd(_exec)
+        spd.start_speedd(_exec, bind_ip=host, port=spd.DEFAULT_SPEEDD_PORT, idle_secs=max(60, secs * 3 + 30))
+        try:
+            ping_res = spd.measure_lan_ping(host, port=spd.DEFAULT_SPEEDD_PORT, count=5)
+            stat_pre = _diag_parse_stat(modem.run_shell(["/usr/sbin/iwpriv rai0 stat 2>&1"], timeout=8.0))
+            cpu_pre = _cpu_jiffies()
+            burst = spd.run_tcp_burst(
+                host, spd.DEFAULT_SPEEDD_PORT, "dl", secs=secs, streams=4,
+                on_midpoint=lambda: _dmesg_mark("/usr/sbin/iwpriv rai0 show stainfo >/dev/null 2>&1", tail_n=160, wait_s=0.2),
+            )
+            stainfo_raw = burst.get("midpoint") if isinstance(burst.get("midpoint"), str) else ""
+            lan_speed_res = {
+                "ping": ping_res,
+                "streams": burst["streams"],
+                "elapsed_sec": burst["elapsed_sec"],
+                "bytes": burst["bytes"],
+                "mbps": burst["mbps"],
+                "errors": burst["errors"],
+            }
+            stat_post = _diag_parse_stat(modem.run_shell(["/usr/sbin/iwpriv rai0 stat 2>&1"], timeout=8.0))
+            cpu_post = _cpu_jiffies()
+        finally:
+            spd.stop_speedd(_exec)
     else:
-        stainfo_raw = _dmesg_mark("/usr/sbin/iwpriv rai0 show stainfo >/dev/null 2>&1", tail_n=160, wait_s=0.2)
+        stat_pre = _diag_parse_stat(modem.run_shell(["/usr/sbin/iwpriv rai0 stat 2>&1"], timeout=8.0))
+        cpu_pre = _cpu_jiffies()
+        if secs > 0 and clean_url:
+            print(f"Executando rajada HTTP ({secs}s, 4 fluxos) contra {urllib.parse.urlparse(clean_url).netloc}...")
+            stop_at = time.perf_counter() + float(secs)
+            t0 = time.perf_counter()
 
-    stat_post = _diag_parse_stat(modem.run_shell(["/usr/sbin/iwpriv rai0 stat 2>&1"], timeout=8.0))
-    cpu_post = _cpu_jiffies()
+            def _worker() -> tuple[int, str]:
+                tot, err = 0, ""
+                while time.perf_counter() < stop_at:
+                    try:
+                        req = urllib.request.Request(clean_url, headers={"User-Agent": "nx620v-suite-diag/1.0"})
+                        with urllib.request.urlopen(req, timeout=max(4.0, float(secs))) as resp:
+                            while time.perf_counter() < stop_at:
+                                chunk = resp.read(131072)
+                                if not chunk:
+                                    break
+                                tot += len(chunk)
+                    except Exception as exc:
+                        err = str(exc)
+                        break
+                return tot, err
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                futs = [ex.submit(_worker) for _ in range(4)]
+                time.sleep(max(0.5, secs / 2.0))
+                stainfo_raw = _dmesg_mark("/usr/sbin/iwpriv rai0 show stainfo >/dev/null 2>&1", tail_n=160, wait_s=0.2)
+                results = [f.result() for f in futs]
+            elapsed = max(0.01, time.perf_counter() - t0)
+            tot_b = sum(r[0] for r in results)
+            http_res = {
+                "url_host": urllib.parse.urlparse(clean_url).netloc,
+                "streams": 4,
+                "elapsed_sec": round(elapsed, 2),
+                "bytes": tot_b,
+                "mbps": round(tot_b * 8.0 / (elapsed * 1e6), 1),
+                "errors": [r[1] for r in results if r[1]][:4],
+            }
+        elif secs > 0:
+            print(f"Janela de observação ativa ({secs}s) — rode seu Speedtest/OpenSpeedTest agora...")
+            half = max(0.5, secs / 2.0)
+            time.sleep(half)
+            stainfo_raw = _dmesg_mark("/usr/sbin/iwpriv rai0 show stainfo >/dev/null 2>&1", tail_n=160, wait_s=0.2)
+            time.sleep(max(0.5, secs - half))
+        else:
+            stainfo_raw = _dmesg_mark("/usr/sbin/iwpriv rai0 show stainfo >/dev/null 2>&1", tail_n=160, wait_s=0.2)
+
+        stat_post = _diag_parse_stat(modem.run_shell(["/usr/sbin/iwpriv rai0 stat 2>&1"], timeout=8.0))
+        cpu_post = _cpu_jiffies()
 
     sta_clients = _diag_parse_stainfo(stainfo_raw, redact_mac=redact_mac)
     amsdu_raw = _dmesg_mark("/usr/sbin/iwpriv rai0 show amsduinfo >/dev/null 2>&1", tail_n=120)
@@ -952,7 +1046,11 @@ def cmd_wifi_diag(
             "stat_post": stat_post,
             "load_window": {
                 "duration_secs": secs,
-                "mode": "http_burst" if (secs > 0 and clean_url) else ("passive_window" if secs > 0 else "instant_snapshot"),
+                "mode": (
+                    "lan_speedtest"
+                    if use_lan_speedtest
+                    else ("http_burst" if (secs > 0 and clean_url) else ("passive_window" if secs > 0 else "instant_snapshot"))
+                ),
                 "delta_tx_ok": d_tx_ok,
                 "delta_tx_fail": d_tx_fail,
                 "delta_tx_per_pct": d_tx_per,
@@ -960,7 +1058,12 @@ def cmd_wifi_diag(
                 "delta_rx_crc": d_rx_crc,
                 "delta_rx_per_pct": d_rx_per,
                 "cpu_busy_pct": cpu_busy,
-                "bytes_per_mpdu": round(http_res["bytes"] / d_tx_ok, 1) if (http_res and http_res.get("bytes", 0) > 0 and d_tx_ok > 0) else None,
+                "bytes_per_mpdu": (
+                    round((lan_speed_res or http_res)["bytes"] / d_tx_ok, 1)
+                    if ((lan_speed_res or http_res) and (lan_speed_res or http_res).get("bytes", 0) > 0 and d_tx_ok > 0)
+                    else None
+                ),
+                "lan_speedtest": lan_speed_res,
                 "http_load": http_res,
             },
             "sta_clients": sta_clients,
@@ -985,7 +1088,8 @@ def cmd_wifi_diag(
     )
     print(
         f"  Telemetria  : {stat_post.get('temp_c', '-')}°C · TX PER={stat_post.get('tx_per_pct', '-')}% · "
-        f"Clientes={len(sta_clients)}" + (f" · Carga={http_res['mbps']} Mbps" if http_res else "")
+        f"Clientes={len(sta_clients)}"
+        + (f" · Speedtest LAN={lan_speed_res['mbps']} Mbps" if lan_speed_res else (f" · Carga={http_res['mbps']} Mbps" if http_res else ""))
     )
     print("  Pistas automáticas:")
     for h in bundle["auto_hints"]:
@@ -1165,12 +1269,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_wd = sub.add_parser("wifi-diag", help="Exporta pacote JSON sanitizado (sem senhas/PSK) de diagnóstico Wi-Fi 5 GHz / 160 MHz")
     p_wd.add_argument("-o", "--output", default=None, help="Arquivo .json de saída (padrão: nx620v_wifi_diag_<timestamp>.json)")
+    p_wd.add_argument("--lan-speedtest", action="store_true", help="Roda Speedtest LAN integrado (nx_speedd em RAM, 5s) durante a coleta")
     p_wd.add_argument("--load-secs", type=int, default=0, help="Janela de observação sob carga em segundos (0-15; ex.: 5 durante um Speedtest)")
     p_wd.add_argument("--load-url", default="", help="URL HTTP/HTTPS opcional para gerar tráfego local durante --load-secs (4 fluxos)")
     p_wd.add_argument("--no-survey", action="store_true", help="Pula scanner de espectro 5 GHz (SiteSurvey)")
     p_wd.add_argument("--redact-ssid", action="store_true", help="Mascara nomes de rede (SSID)")
     p_wd.add_argument("--redact-mac", action="store_true", help="Mascara endereços MAC dos clientes e vizinhos")
     p_wd.add_argument("--note", default="", help="Observação opcional (ex.: 'Perto 1m', 'Quarto 8m')")
+
+    p_ws = sub.add_parser("wifi-speedtest", help="Executa Speedtest LAN (PC <-> NX620v) via nx_speedd em RAM")
+    p_ws.add_argument("--secs", type=int, default=5, help="Duração por direção em segundos (2-15, padrão: 5)")
+    p_ws.add_argument("--streams", type=int, default=4, help="Fluxos TCP paralelos (1-8, padrão: 4)")
+    p_ws.add_argument("--mode", choices=["both", "dl", "ul"], default="both", help="Direção do teste (padrão: both)")
+    p_ws.add_argument("--iface", choices=["rai0", "ra0"], default="rai0", help="Interface Wi-Fi para métricas PER/MCS (padrão: rai0)")
 
     return p
 
@@ -1274,6 +1385,17 @@ def main() -> int:
             redact_mac=args.redact_mac,
             load_url=args.load_url,
             note=args.note,
+            use_lan_speedtest=args.lan_speedtest,
+            host=host,
+        )
+    elif args.command == "wifi-speedtest":
+        cmd_wifi_speedtest(
+            modem,
+            host=host,
+            secs=args.secs,
+            streams=args.streams,
+            mode=args.mode,
+            iface=args.iface,
         )
 
     return 0

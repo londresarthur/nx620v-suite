@@ -4,6 +4,26 @@ Registro de todas as alterações relevantes do projeto **nx620v-suite**, organi
 
 ---
 
+## 2026-12-25 — Speedtest LAN integrado (`PC ↔ NX620v` em RAM via `nx_speedd`) na aba Wi-Fi 6, Diagnóstico `.json` e CLI
+
+### Adicionado — Servidor embarcado `nx_speedd` (`tools/nx_speedd/nx_speedd.c`, `web/backend/bin/nx_speedd`)
+- Adicionado código-fonte C reproduzível (`tools/nx_speedd/nx_speedd.c` + `README.md`) e binário ARM64 estático (`web/backend/bin/nx_speedd`, `51 KB`, validado por SHA-256) com dois reforços de segurança:
+  - **Bind exclusivo no IP da LAN** (`bind_ip`, nunca exposto na WAN).
+  - **Auto-encerramento por inatividade** (`idle_timeout` via `select()` + contador atômico de conexões ativas), além de `killall` imediato ao final de cada teste e armazenamento somente em `/var/tmp` (100% RAM).
+
+### Adicionado — Backend & Integração (`web/backend/speedtest_service.py`, `web/backend/wifi_service.py`, `web/backend/app.py`)
+- Novo módulo `speedtest_service.py` (100% stdlib Python, multiplataforma Windows/Linux/macOS): deploy em RAM com cache MD5 remoto, Ping LAN TCP (`min/median/max ms`), Download e Upload paralelos (1–8 fluxos TCP com `recv_into`/`TCP_NODELAY`/`1 MB` buffers) correlacionados com deltas de `iwpriv rai0 stat` (`TX/RX PER`, `bytes_per_mpdu`), CPU% do roteador e `stainfo` capturado no meio da rajada.
+- Novo endpoint **`POST /api/wifi/speedtest`** (`duration_secs`, `streams`, `mode`: `both`/`dl`/`ul`, `iface`).
+- Integrado `use_lan_speedtest=true` em `WifiEngineeringService.collect_wifi_diagnostic()` e `POST /api/wifi/diagnostic`: mede o enlace Wi-Fi real sem depender da internet 5G nem de OpenSpeedTest externo, gravando Ping/Mbps/Bytes-por-MPDU/PER no `.json` e gerando pista automática caso o throughput em 160 MHz fique abaixo de 850 Mbps.
+
+### Adicionado — Frontend & CLI (`WifiPage.tsx`, `i18n/pt.ts`, `i18n/en.ts`, `web/static/`, `cli/nx620v_suite.py`)
+- Novo botão e diálogo **`Speedtest LAN`** na aba **Wi-Fi 6** exibindo cards de **Ping LAN**, **Download (Mbps + TX PER + B/MPDU + CPU%)**, **Upload (Mbps + RX PER + CPU% + °C)** e **Cliente ativo (BW/MCS/PHY/RSSI)**.
+- Diálogo **`Diagnóstico Wi-Fi (.json)`** atualizado com **`Speedtest LAN integrado — 5 s (automático, recomendado)`** como modo padrão.
+- Novos comandos na CLI: **`wifi-speedtest`** (`--secs`, `--streams`, `--mode`, `--iface`) e flag **`--lan-speedtest`** no **`wifi-diag`**.
+- Documentação atualizada em `docs/how-to/wifi-160mhz-mt7915.md`, `docs/reference/api-http-endpoints.md` e `README.md`.
+
+---
+
 ## 2026-12-25 — Coletor de diagnóstico Wi-Fi 5 GHz / 160 MHz em 1 clique (`.json` sanitizado, Web NOC + CLI)
 
 ### Adicionado — Backend (`web/backend/wifi_service.py`, `web/backend/app.py`)

@@ -110,19 +110,25 @@ Se o desempenho em 160 MHz ficar abaixo do esperado em outra unidade ou ambiente
 
 ### Pela interface Web NOC
 1. Abra a aba **Wi-Fi 6** e clique em **`Diagnóstico Wi-Fi (.json)`** no topo da página.
-2. Escolha **Snapshot rápido (~6 s)** ou **Captura sob carga (5 s / 10 s)** (nesse modo, clique no botão e inicie seu Speedtest / OpenSpeedTest durante a janela — ou informe opcionalmente uma URL HTTP local de carga).
-3. Clique em **`Coletar e Baixar .json`**: o navegador baixa o arquivo pronto para envio e exibe as **pistas automáticas** diretamente no diálogo.
+2. O modo padrão já é **`Speedtest LAN integrado — 5 s (automático, recomendado)`**, que sobe temporariamente o servidor leve `nx_speedd` em RAM (vinculado apenas à LAN), mede Ping + Download TCP (4 fluxos) direto entre o PC e o roteador e captura toda a telemetria sob carga sem depender da internet 5G nem do OpenSpeedTest. Também há opções de **Snapshot rápido (~6 s)** ou **Speedtest manual externo (5 s / 10 s)**.
+3. Clique em **`Coletar e Baixar .json`**: o navegador baixa o arquivo pronto para envio e exibe os chips de resumo (Mbps, Ping, PER, T4) + **pistas automáticas** diretamente no diálogo.
+
+### Speedtest LAN dedicado (`PC ↔ NX620v`, 100% em RAM)
+- **Web NOC**: na barra superior da aba **Wi-Fi 6**, clique em **`Speedtest LAN`** para medir **Ping LAN (ms)**, **Download (Mbps)** e **Upload (Mbps)** direto contra o roteador (1/4/8 fluxos TCP, 5 s ou 10 s), com **TX/RX PER**, **Bytes/MPDU**, **CPU%** e **MCS/RSSI** do cliente sob carga. O binário ARM64 `nx_speedd` (~51 KB, código-fonte aberto em `tools/nx_speedd/nx_speedd.c`, SHA-256 verificado) roda apenas em `/var/tmp` vinculado ao IP da LAN e encerra imediatamente ao fim do teste.
 
 ### Pela CLI (`cli/nx620v_suite.py`)
 ```powershell
-# Snapshot rápido (~6 s) com espectro 5 GHz e todas as senhas removidas
+# Speedtest LAN direto (Ping + Download + Upload, 4 fluxos TCP)
+python cli/nx620v_suite.py wifi-speedtest --secs 5 --streams 4
+
+# Diagnóstico completo com Speedtest LAN integrado (recomendado para análise remota)
+python cli/nx620v_suite.py wifi-diag --lan-speedtest --note "160MHz - 2m"
+
+# Snapshot rápido (~6 s) sem tráfego
 python cli/nx620v_suite.py wifi-diag
 
-# Captura sob carga durante 5 s (inicie seu Speedtest junto) + nota de distância
-python cli/nx620v_suite.py wifi-diag --load-secs 5 --note "Quarto 8m · OpenSpeedTest"
-
-# Captura sob carga gerando 4 fluxos HTTP locais + ocultando SSID e MAC
-python cli/nx620v_suite.py wifi-diag --load-secs 5 --load-url http://192.168.1.50:3000/downloading --redact-ssid --redact-mac
+# Captura sob carga durante Speedtest externo + ocultando SSID e MAC
+python cli/nx620v_suite.py wifi-diag --load-secs 5 --redact-ssid --redact-mac
 ```
 
 ---
