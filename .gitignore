@@ -10,6 +10,9 @@ cli/known_hosts
 # Bancos de dados locais, sessões gravadas e capturas
 web/data/
 /data/
+data/precal/
+tools/nx_precal_kmod/*.ko
+tools/nx_precal_kmod/*.o
 *.db
 *.db-wal
 *.db-shm

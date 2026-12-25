@@ -1300,6 +1300,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_ws.add_argument("--mode", choices=["both", "dl", "ul"], default="both", help="Direção do teste (padrão: both)")
     p_ws.add_argument("--iface", choices=["rai0", "ra0"], default="rai0", help="Interface Wi-Fi para métricas PER/MCS (padrão: rai0)")
 
+    p_wp = sub.add_parser(
+        "wifi-precal",
+        help="Protótipo CLI Nível 2 (100%% RAM): Pre-Cal DPD 5 GHz portátil via módulo .ko (check/generate/apply/status/unload)",
+    )
+    p_wp.add_argument("action", choices=["check", "generate", "apply", "status", "unload"], help="Ação Pre-Cal em RAM")
+    p_wp.add_argument("--channel", type=int, default=100, help="Canal primário 160 MHz para `apply` (36..64 ou 100..128, padrão: 100)")
+    p_wp.add_argument("--rebuild", action="store_true", help="Força re-extração de ABI de mt_wifi.ko e recompilação do .ko")
+
     return p
 
 
@@ -1414,6 +1422,22 @@ def main() -> int:
             mode=args.mode,
             iface=args.iface,
         )
+    elif args.command == "wifi-precal":
+        kmod_dir = Path(__file__).resolve().parent.parent / "tools" / "nx_precal_kmod"
+        if str(kmod_dir) not in sys.path:
+            sys.path.insert(0, str(kmod_dir))
+        import precal_manager as pm
+
+        if args.action == "check":
+            pm.cmd_precal_check(modem, rebuild=args.rebuild)
+        elif args.action == "generate":
+            pm.cmd_precal_generate(modem, rebuild=args.rebuild)
+        elif args.action == "apply":
+            pm.cmd_precal_apply(modem, channel=args.channel, rebuild=args.rebuild)
+        elif args.action == "status":
+            pm.cmd_precal_status(modem)
+        elif args.action == "unload":
+            pm.cmd_precal_unload(modem)
 
     return 0
 

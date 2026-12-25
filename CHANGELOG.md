@@ -4,6 +4,22 @@ Registro de todas as alterações relevantes do projeto **nx620v-suite**, organi
 
 ---
 
+## 2026-12-25 — Pesquisa & Protótipo CLI Nível 2: Módulo Kernel AArch64 Portátil em RAM (`tools/nx_precal_kmod/` + `wifi-precal`) para Pre-Cal DPD 5 GHz (MT7915E2)
+
+### Adicionado — Construtor `.ko` Portátil Zero-SDK e Ponte MCU em RAM (`tools/nx_precal_kmod/`)
+- **`build_kmod.py`**: construtor portátil de módulos kernel AArch64 Linux 4.19.x sem dependência de headers/SDK do fabricante (via `zig cc --target=aarch64-freestanding-none` + `zig ld.lld -r`), extraindo dinamicamente `vermagic`, layout exato de `struct module` (`.gnu.linkonce.this_module`) e todos os CRCs `__versions` diretamente do `mt_wifi.ko` da unidade alvo, com verificação estrita de ELF (`ET_REL`, `EM_AARCH64`, `.plt`/`.init.plt` `SHT_NOBITS`, zero relocações GOT/PLT e match 100% de CRCs) e modos `--abi-json`, `--dump-abi` e `--verify-only`.
+- **`nx_precal_probe.c` (Estágio 1)** e **`nx_precal_bridge.c` (Estágio 2/3)**: sonda somente leitura e ponte MCU em RAM (`ping_temp`, `ping_extcmd`, `inspect_ts`, `prek_capture` via hook temporário seguro de `mt_op_evt_rf_test_cb` capturando `EXT_EVENT 0x04`, e `upload_dpd` via `EXT_CMD 0xac` nos dois sintetizadores `Sx[0]=0xe0002c10` e `Sx[1]=0xe0002400`), com invariantes rígidos de segurança (`ChipID == 0x7915`, guarda estrita `/tmp/` para arquivos e **zero escrita em flash/MTD/UBI/eFuse**).
+- **`precal_manager.py` e subcomandos `wifi-precal` em `cli/nx620v_suite.py`**: `wifi-precal check`, `generate`, `apply --channel <ch>`, `status` e `unload` com cache local por unidade (`data/precal/<mac_slug>_mt7915_5g.bin` + `.meta.json`, ignorado no `.gitignore`) e validação *fail-safe* da assinatura da tabela de bypass na DLM da N9 (`0x00245698 == 0x00000302`).
+
+### Descobertas Científicas Documentadas (`docs/how-to/wifi-160mhz-mt7915.md`)
+- **Nível 1 (`ATESTART + ReCal=0:7`)**: descartado em bancada (`1.128,0 → 18,4 Mbps`).
+- **Causa raiz no firmware N9 (`MT7915_FirmwareImage_E2`)**: decodificado que `e2p[0x194] BIT(5)` (`0x28` de fábrica, máscara em `0x002456ac`) desabilita explicitamente o 5G ePA DPD porque o front-end `5GePA` externo do NX620v satura a malha de loopback (`30+` clipes `0x0080/0x017e` + flatness `0x0401` = `+6 dB`, elevando a temperatura a `84–86 °C` e derrubando `M9` a `100%` PER), enquanto a captura `5GePA=0` (`iPA`) gera tabelas 100% limpas (`0` clipes, flatness `0x1f3..0x201`) nas 4 sub-bandas (`5200/5280/5540/5600 MHz`).
+- **Validação controlada M5 (CH 100 e CH 48)**:
+  - **Substituição rápida do primer `T4` em boot frio (`5,6 s`)**: subir o cache `iPA` em RAM + `0x002456ac=0` + `PhyChannel` tirou um boot frio sem `T4` de **`0,0 Mbps` (`PER 51,78%`)** direto para **`1.187,0 Mbps` (`AUTO`) / `1.242,9 Mbps` (`M9`, `PER 2,47%`)** em **5,6 s**, sem bounce de `rai0` e sem um segundo ciclo de CAC DFS.
+  - **Teto físico 1024-QAM (`2S-MCS10/11`) comprovado**: mesmo com `Directly apply DPD & Flatness pre-k result !` confirmado em hardware nos dois sintetizadores (`0xe0002c10` + `0xe0002400`) e varredura de curvas sintéticas AM/AM+AM/PM, `Level 2 DPD` melhorou a estabilidade em `AUTO` (`1.226,6 Mbps`, `PER 2,53%` vs `1.153,7 Mbps`, `PER 3,52%`), mas manteve inalterado o piso de EVM em `M10` (`46,4%` vs `45,2%` no CH 100; `96,78%` vs `96,77%` no CH 48) e `M11` (`77,2%` vs `76,0%`), encerrando a investigação de firmware stock com prova definitiva.
+
+---
+
 ## 2026-12-25 — Primer `T4` por bloco 160 MHz (`cen50` / `cen114`), correções BusyBox `sleep` e auditoria profunda de `BA 256` / `A-MSDU` / `Pre-Cal DPD`
 
 ### Melhorado — Calibração 160 MHz & Diagnóstico (`web/backend/wifi_service.py`, `cli/nx620v_suite.py`)

@@ -74,6 +74,35 @@ Para investigar se era possível ultrapassar com segurança (100% em RAM, risco 
      - Manter **`5GePA=0 + 5GeLNA=1`** (`0x196=0x00, 0x198=0x0d`) derrubou o RSSI em `-30 dB` (`-23 → -55 dBm`, `4,3 Mbps`), provando que `0x196=0x00` desliga o amplificador externo (útil somente durante o primer `T4`).
      - Tanto reduzir **`TxPower` até `10%`** quanto aplicar **backoff por MCS em EEPROM/SKU até `11 dBm`** mantiveram exatamente o mesmo piso de `M10` (`~30–33%` PER) e `M11` (`~68–71%` PER), descartando compressão de PA ou saturação de RX; o cooler em `TURBO` (`/lib/fan_speed set 3`, `-6 °C` sob carga) trouxe ganho térmico leve (`-2,5 pp` em `M10`, `UL 260 → 316 Mbps`).
    - **Ganho real encontrado e integrado**: executar o **primer `T4` por bloco de 160 MHz** (`cen50` vs `cen114`) rendeu **+74 Mbps** (`1.127,7 → 1.201,9 Mbps`), reduziu o TX PER de `4,51% → 2,62%` e reduziu `M10 PER` de `35,1% → 29,9%`.
+3. **Frente 3 — Auditoria Profunda de Pre-Cal DPD 5 GHz (Nível 1 ATE + Nível 2 `.ko` Portátil em RAM):**
+   - **Nível 1 (`ATESTART` + `ReCal=0:7` / `TX_DPD_LINK` via `iwpriv`)**: validado em bancada no CH 100 — degradou severamente o link de **`1.128,0 Mbps → 18,4 Mbps`** (entrando em estado `RfTest`), confirmado como beco sem saída.
+   - **Causa raiz decodificada no código de máquina NDS32 do firmware N9 (`MT7915_FirmwareImage_E2`)**:
+     - Em `0xe006273c..0xe006291a`, a função `0xe007faf8` consulta **`e2p[0x194]`** (e não `0x196`, que liga `5GePA/5GeLNA`) usando a tabela de máscaras na DLM `0x00245698..0x002456ac`, onde **`BIT(5)` (`0x20`, endereço `0x002456ac`) = Bypass 5G ePA DPD** (e `BIT(3)` = Bypass 2G ePA DPD). De fábrica, o NX620v vem com `e2p[0x194] = 0x28` (DPD de ePA explicitamente desativado pela TP-Link).
+     - Em `BW[3]` (160 MHz dual-synthesizer), a N9 pula a calibração DPD online e só aplica DPD via `Directly apply DPD & Flatness pre-k result !` se `e2p[0x194] BIT(5) == 0` **e** a flag `Pre-Cal Valid` (`0xe00621dc`) estiver ativa após upload via `EXT_CMD 0xac` (`halPhyCalUploadDpdFlatnessResult`), usando dois endereços fixos na SRAM da N9: **`0xe0002c10`** (`Sx[0]`, metade inferior de 80 MHz, Ant 0..3) e **`0xe0002400`** (`Sx[1]`, metade superior de 80 MHz, Ant 2..3).
+   - **Por que a TP-Link desativou o 5G ePA DPD de fábrica (`e2p[0x194]=0x28`) — provado em hardware**:
+     - Capturar `prek_capture` (`cal_item=0x10000000`) com `5GePA=1` produziu **`30+` pontos saturados no limite** (`0x0080`/`0x017e`) nos estágios `G1..G4` e explosão do filtro de flatness da Antena 3 (`0x00000401` = `+6 dB`, elevando RSSI `-22 → -19 dBm`, temperatura `72 → 84–86 °C` e levando `M9` a `100%` PER), além de `0x194=0x08` no boot de `rai0` causar `BcnCheck: nobcn` / `SER_RESET` mesmo em 80 MHz — comprovando que o front-end `5GePA` externo do NX620v não possui malha de loopback DPD calibrada.
+     - Em contraste, capturar com **`5GePA=0` (`iPA`)** em 20 MHz produziu tabelas **100% limpas (`0` clipes nas 4 antenas, flatness `0x1f3..0x201`)** nas 4 sub-bandas (`5200/5280/5540/5600 MHz`).
+   - **Aplicação ao vivo em RAM via módulo `.ko` portátil (`tools/nx_precal_kmod/`) — resultados M5 (A/B/A no CH 100 e CH 48)**:
+     - **Descoberta operacional (boot frio em 5,6 s sem primer `T4`)**: subindo os 4 KB de cache `iPA` local via `EXT_CMD 0xac` + destravando apenas a máscara `0x002456ac=0` na DLM da N9 (sem bounce de `rai0` nem `BcnCheck: nobcn`) + pulso `PhyChannel 80M → 160M`, um boot frio que ficava travado em **`0,0 Mbps` (`PER 51,78%`)** saltou em **5,6 s** direto para **`1.187,0 Mbps` (`AUTO`) / `1.242,9 Mbps` (`M9`, `PER 2,47%`)** — substituindo integralmente o primer `T4` sem precisar desligar `5GePA` nem aguardar um segundo CAC DFS de 65 s.
+     - **Comparação com `BASE 2` já calibrado com `T4`**: no CH 100, `Level 2 Dual-Sx DPD` atingiu **`1.226,6 Mbps` (`min=1222,3, max=1243,2`, `PER 2,53%`, `UL 491,6 Mbps`)** vs `BASE 2` **`1.153,7 Mbps` (`PER 3,52%`, `UL 486,0 Mbps`)** — melhor estabilidade em `AUTO`, porém mantendo **exatamente o mesmo piso de EVM em 1024-QAM** (`M10 46,4%` vs `45,2%` no CH 100; `96,78%` vs `96,77%` no CH 48; `M11 77,2%` vs `76,0%`), inclusive com curvas sintéticas AM/AM e AM/PM (`±32`/`±24`) e com `eTSSI=0x15` (`7,06%` PER, pior que `0x00`). Isso fecha cientificamente o diagnóstico: o teto `2S-MCS9` (~1,23–1,35 Gbps) é o limite físico do silício/front-end MT7915E2 dual-synthesizer 80+80 MHz do NX620v em firmware stock.
+
+### Protótipo CLI Nível 2 — Pre-Cal DPD em RAM (`wifi-precal`)
+> Ferramenta avançada de bancada (100% RAM, zero escrita em flash). Extrai automaticamente `vermagic` e CRCs `__versions` do `mt_wifi.ko` da unidade alvo via `tools/nx_precal_kmod/build_kmod.py` e aborta em *fail-safe* se houver qualquer divergência de ABI ou endereço N9 DLM.
+
+```powershell
+# 1. Validar ABI/CRCs da unidade alvo e compatibilidade da N9 DLM
+python cli/nx620v_suite.py wifi-precal check
+
+# 2. Gerar cache Pre-Cal 5 GHz exclusivo da unidade (data/precal/<mac>_mt7915_5g.bin, 1x por roteador)
+python cli/nx620v_suite.py wifi-precal generate
+
+# 3. Reaplicar rapidamente em RAM após boot (~5,6 s, CH 100 ou CH 48/36)
+python cli/nx620v_suite.py wifi-precal apply --channel 100
+
+# 4. Consultar status ou descarregar completamente
+python cli/nx620v_suite.py wifi-precal status
+python cli/nx620v_suite.py wifi-precal unload
+```
 
 ---
 
