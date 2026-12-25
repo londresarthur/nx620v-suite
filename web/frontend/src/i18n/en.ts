@@ -179,7 +179,6 @@ const en = {
     saveRadio: 'Save',
     savingRadio: 'Saving…',
     calibrating160: 'Calibrating 160 MHz…',
-    guard160: '160M Guard',
     iwprivTitle: 'Live Driver Tweaks (iwpriv set)',
     iface: 'Interface',
     param: 'Parameter',

@@ -334,11 +334,10 @@ export const WifiPage: React.FC = () => {
     }
   };
 
-  const toggleGuard160 = async () => {
+  const toggleGuard160 = async (nextEnabled: boolean) => {
     try {
-      const nextEnabled = !wifi160Guard?.enabled;
       const chVal = parseInt(r5.channel, 10);
-      const ch = nextEnabled ? (chVal >= 100 && chVal <= 128 ? 100 : 36) : wifi160Guard?.channel ?? 36;
+      const ch = nextEnabled ? (VALID_160_CHANNELS.has(chVal) ? chVal : 36) : wifi160Guard?.channel ?? 36;
       const g = await apiFetch('/api/wifi/guard-160', {
         method: 'POST',
         body: JSON.stringify({ enabled: nextEnabled, channel: ch }),
@@ -346,7 +345,7 @@ export const WifiPage: React.FC = () => {
       setWifi160Guard(g);
       const ba = await apiFetch('/api/suites/boot-all');
       if (ba.boot_all) setBootAll(ba.boot_all);
-      notify(`160M Guard: ${g.enabled ? `ON (CH ${g.channel})` : 'OFF'}`, 'success');
+      notify(`${t('common.bootReapply')}: ${g.enabled ? `ON (CH ${g.channel})` : 'OFF'}`, 'success');
     } catch (e) {
       notify((e as Error).message, 'error');
     }
@@ -686,15 +685,16 @@ export const WifiPage: React.FC = () => {
                       sx={{ bgcolor: theme.m3.tertiaryContainer, color: theme.m3.onTertiaryContainer }}
                     />
                   ) : null}
-                  <Chip
-                    size="small"
-                    clickable
-                    onClick={toggleGuard160}
-                    label={`${t('wifi.guard160')}: ${wifi160Guard?.enabled ? `ON (${wifi160Guard.channel})` : 'OFF'}`}
-                    sx={{
-                      bgcolor: wifi160Guard?.enabled ? theme.m3.successContainer : theme.m3.surfaceContainerHigh,
-                      color: wifi160Guard?.enabled ? theme.m3.onSuccessContainer : theme.m3.onSurfaceVariant,
-                    }}
+                  <FormControlLabel
+                    sx={{ m: 0 }}
+                    control={
+                      <Switch
+                        size="small"
+                        checked={Boolean(wifi160Guard?.enabled)}
+                        onChange={(e) => toggleGuard160(e.target.checked)}
+                      />
+                    }
+                    label={<Typography variant="caption">{t('common.bootReapply')}</Typography>}
                   />
                 </Stack>
               }

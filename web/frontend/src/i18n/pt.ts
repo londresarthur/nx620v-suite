@@ -181,7 +181,6 @@ const pt: TranslationSchema = {
     saveRadio: 'Salvar',
     savingRadio: 'Salvando…',
     calibrating160: 'Calibrando 160 MHz…',
-    guard160: 'Guard 160M',
     iwprivTitle: 'Ajustes Live (iwpriv set)',
     iface: 'Interface',
     param: 'Parâmetro',
