@@ -150,7 +150,8 @@ class FanService:
             self._boost_depth += 1
             prev_mode = self.config.get("mode", "factory")
             prev_gear = self.last_gear
-            self.ensure_tachometer()
+            # Não carrega fan_speed.ko em modo factory (evita módulo extra fora do boot padrão da TP-Link);
+            # `/lib/fan_speed set 3` opera direto em `/proc/tp_led`.
             self._apply_gear_hw(3, pause_thermal_engine=True)
             return {"prev_mode": prev_mode, "prev_gear": prev_gear, "boost_depth": self._boost_depth}
 

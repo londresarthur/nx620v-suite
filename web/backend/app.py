@@ -360,24 +360,27 @@ async def _telemetry_loop() -> None:
                 include_throttling = has_visible_ui and ((now - modem_svc._last_throt_ts) >= 10.0)
                 estimate_towers = bool(vis_tabs & {"live", "anatel"})
             else:
+                speedtest_busy = speedtest_mgr.is_running()
                 interval = max(2.0, min(15.0, state.poll_interval))
                 want_cell = recording_on or bool(vis_tabs & {"live", "starlink", "radio", "anatel", "speedtest"})
-                include_at = (not esim_svc.busy) and want_cell and (
+                include_at = (not esim_svc.busy) and (not speedtest_busy) and want_cell and (
                     (modem_svc._last_at_ts == 0.0) or ((now - modem_svc._last_at_ts) >= 15.0)
                 )
                 include_ca = include_at and (recording_on or bool(vis_tabs & {"live", "speedtest"}))
-                include_bands = (not esim_svc.busy) and ("radio" in vis_tabs) and (
+                include_bands = (not esim_svc.busy) and (not speedtest_busy) and ("radio" in vis_tabs) and (
                     (not modem_svc.has_cached_bands()) or ((now - modem_svc._last_bands_ts) >= 60.0)
                 )
 
                 # RF extra dividido por aba: ZERO comandos desperdiçados fora da aba que exibe!
                 need_ov_extra = (
                     (not esim_svc.busy)
+                    and (not speedtest_busy)
                     and ("live" in vis_tabs)
                     and ((modem_svc._last_extra_overview_ts == 0.0) or ((now - modem_svc._last_extra_overview_ts) >= 60.0))
                 )
                 need_mimo_extra = (
                     (not esim_svc.busy)
+                    and (not speedtest_busy)
                     and ("mimo" in vis_tabs)
                     and ((modem_svc._last_extra_mimo_ts == 0.0) or ((now - modem_svc._last_extra_mimo_ts) >= 30.0))
                 )
@@ -391,20 +394,21 @@ async def _telemetry_loop() -> None:
                     extra_scope = "none"
 
                 # Wi-Fi `iwpriv stat` no máximo a cada 10s e apenas em Visão Geral / Wi-Fi / Speedtest / cooler ativo
-                include_wifi = bool(vis_tabs & {"live", "wifi", "speedtest"} or fan_active) and (
+                # (pausado durante execução ativa de Speedtest para evitar contenção de `iwpriv` no driver `mt_wifi`)
+                include_wifi = (not speedtest_busy) and bool(vis_tabs & {"live", "wifi", "speedtest"} or fan_active) and (
                     (modem_svc._last_wifi_ts == 0.0) or ((now - modem_svc._last_wifi_ts) >= 10.0)
                 )
                 include_thermals = bool(vis_tabs & {"live", "hardware", "wifi", "speedtest"}) or recording_on or fan_active
-                include_throttling = has_visible_ui and (
+                include_throttling = (not speedtest_busy) and has_visible_ui and (
                     (modem_svc._last_throt_ts == 0.0) or ((now - modem_svc._last_throt_ts) >= 10.0)
                 )
-                estimate_towers = bool(vis_tabs & {"live", "anatel"})
+                estimate_towers = (not speedtest_busy) and bool(vis_tabs & {"live", "anatel"})
 
             tel = await _collect_full_telemetry(
                 include_web=False,
                 include_extra=False,
                 include_at=include_at,
-                run_guards=guards_active,
+                run_guards=guards_active and (not speedtest_mgr.is_running()),
                 include_ca=include_ca,
                 include_bands=include_bands,
                 extra_scope=extra_scope,

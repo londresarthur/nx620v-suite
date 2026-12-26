@@ -204,7 +204,7 @@ def performance_boost_guard(
                 st_raw = run_shell_fn(
                     'p=$(pidof thermal_engine 2>/dev/null | awk \'{print $1}\'); '
                     'te="0"; [ -n "$p" ] && st=$(awk \'{print $3}\' /proc/$p/stat 2>/dev/null) && [ "$st" != "T" ] && te="1"; '
-                    'echo "TE=$te"; cat /proc/tp_led 2>/dev/null || true',
+                    'echo "TE=$te"; grep "^FAN" /proc/tp_led 2>/dev/null || true',
                     6.0,
                 )
                 standalone_prev_te_running = "TE=1" in st_raw
@@ -667,7 +667,10 @@ def _parse_stainfo_lines(raw: str) -> List[Dict[str, Any]]:
 
 
 def _sample_stat_and_cpu(run_shell_fn: Callable[[str, float], str], iface: str) -> Tuple[Dict[str, Any], List[int]]:
-    raw = run_shell_fn(f"head -n 1 /proc/stat 2>/dev/null; echo __NXST__; /usr/sbin/iwpriv {iface} stat 2>&1", 8.0)
+    raw = run_shell_fn(
+        f'_c=""; read -r _c < /proc/stat 2>/dev/null; echo "$_c"; echo __NXST__; /usr/sbin/iwpriv {iface} stat 2>&1',
+        8.0,
+    )
     parts = raw.split("__NXST__", 1)
     cpu = _parse_cpu_line(parts[0])
     st = _parse_stat_counters(parts[1] if len(parts) > 1 else "")
@@ -1443,7 +1446,9 @@ def run_wan_speedtest(
                 "boost": boost_meta,
             })
 
-            cpu_pre = _parse_cpu_line(_run_shell("head -n 1 /proc/stat 2>/dev/null", 6.0))
+            cpu_pre = _parse_cpu_line(
+                _run_shell('_c=""; read -r _c < /proc/stat 2>/dev/null; echo "$_c"', 6.0)
+            )
             dl_curve: List[Dict[str, Any]] = []
             ul_curve: List[Dict[str, Any]] = []
             final_obj: Optional[Dict[str, Any]] = None
@@ -1602,7 +1607,9 @@ def run_wan_speedtest(
                 detail = " | ".join(err_lines[-3:]) if err_lines else "Nenhum resultado final retornado pelo speedtest CLI."
                 raise SpeedtestError(f"Speedtest WAN falhou: {detail}")
 
-            cpu_post = _parse_cpu_line(_run_shell("head -n 1 /proc/stat 2>/dev/null", 6.0))
+            cpu_post = _parse_cpu_line(
+                _run_shell('_c=""; read -r _c < /proc/stat 2>/dev/null; echo "$_c"', 6.0)
+            )
             cpu_busy_pct = _calc_cpu_pct(cpu_pre, cpu_post)
             tel_now = get_telemetry_fn() if get_telemetry_fn is not None else {}
             rf_snap, rf_summary = _build_wan_rf_snapshot(tel_now, cpu_busy_pct)

@@ -4,6 +4,15 @@ Registro de todas as alterações relevantes do projeto **nx620v-suite**, organi
 
 ---
 
+## 2026-12-26 — Isolamento de guards/telemetria e remoção de carga de `fan_speed.ko` durante Speedtest
+
+### Corrigido (`web/backend/fan_service.py`, `speedtest_service.py`, `app.py`)
+- **`acquire_turbo_boost()` sem `insmod fan_speed.ko` (`fan_service.py`):** o boost temporário de ventoinha para `TURBO` (100%) durante testes WAN/LAN não carrega mais `fan_speed.ko` nem reconfigura pull-up GPIO 11 em modo `factory`, acionando `/lib/fan_speed set 3` diretamente via `/proc/tp_led`.
+- **Isolamento do `_telemetry_loop` durante Speedtest ativo (`app.py`):** pausa `wifi_160_guard`, `boot_reapply`, polling AT (`mobile_cli`) e `iwpriv` enquanto `speedtest_mgr.is_running()` estiver ativo, evitando qualquer contenção no driver `mt_wifi`, sobrescrita de `scaling_governor` ou reinício de `rai0` no meio de um teste.
+- **Leitura de `/proc/stat` sem fork (`speedtest_service.py`):** substituído `head -n 1 /proc/stat` por builtin `read -r` do BusyBox `ash` (e `cat /proc/tp_led` por `grep "^FAN" /proc/tp_led` no modo CLI standalone).
+
+---
+
 ## 2026-12-26 — Aba Speedtest unificada (WAN Quectel via Ookla CLI em `/data/nx620v/` + LAN Wi-Fi em tempo real)
 
 ### Adicionado (`web/backend/speedtest_service.py`, `app.py`, `db.py`, `fan_service.py`, `web/frontend/`, `cli/nx620v_suite.py`)
