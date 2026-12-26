@@ -696,6 +696,11 @@ class WifiEngineeringService:
         raw = self.db.get_settings().get("last_router_uptime", "")
         return int(raw) if raw.isdigit() else None
 
+    def is_guard_enabled(self) -> bool:
+        with self._lock:
+            s = self.db.get_settings() if self.db else {}
+            return s.get("wifi_160_enforce") == "1"
+
     def get_guard_status(self) -> Dict[str, Any]:
         with self._lock:
             s = self.db.get_settings() if self.db else {}
@@ -1031,12 +1036,34 @@ class WifiEngineeringService:
             if self._last_enforce_ts and (now - self._last_enforce_ts) < 210.0 and not reboot_detected:
                 return self.get_guard_status()
 
-            # Checa o driver a cada ~25s (ou imediatamente se detectar reboot)
-            if not reboot_detected and (now - self._last_check_ts) < 25.0:
+            # Checa periodicamente a cada ~120s (ou imediatamente se detectar reboot).
+            # Quando já confirmado ativo neste boot, usa checagem 100% passiva em RAM/tmpfs/.dat
+            # (ZERO `iwpriv show devinfo` e ZERO spam no `dmesg`), só consultando `iwpriv` se houver drift.
+            if not reboot_detected and (now - self._last_check_ts) < 120.0:
                 return self.get_guard_status()
 
             self._last_check_ts = now
             try:
+                if (
+                    not reboot_detected
+                    and self.last_base2.get("active")
+                    and self.last_driver_5g.get("is_160mhz")
+                    and self.last_driver_5g.get("channel") == target_ch
+                ):
+                    target_cen = 114 if target_ch >= 100 else 50
+                    chk_cmd = (
+                        f'mount | grep -q "tmpfs on {MISC_RO_DIR}" && echo "T=1" || echo "T=0"; '
+                        f'[ -f /tmp/nx620v_160_e0_primed_cen{target_cen} -o -f /tmp/nx620v_160_t4_primed_cen{target_cen} -o -f {T4_PRIMED_FLAG} ] && echo "P=1" || echo "P=0"; '
+                        f'grep -q "^DisableCalFree=1" {DAT_5G_PATH} 2>/dev/null && echo "D=1" || echo "D=0"; '
+                        f'grep -q "^VHT_BW=2" {DAT_5G_PATH} 2>/dev/null && echo "B=1" || echo "B=0"; '
+                        f'if [ -d {LOCK_160_DIR} ] && kill -0 "$(cat {LOCK_160_DIR}/pid 2>/dev/null)" 2>/dev/null; then echo "L=1"; else echo "L=0"; fi'
+                    )
+                    fast_raw = self.ssh.run_shell(chk_cmd, timeout=8.0, retry=True)
+                    if "L=1" in fast_raw:
+                        return self.get_guard_status()
+                    if all(tok in fast_raw for tok in ("T=1", "P=1", "D=1", "B=1")):
+                        return self.get_guard_status()
+
                 b2 = self.read_base2_status()
                 if b2.get("applying"):
                     return self.get_guard_status()

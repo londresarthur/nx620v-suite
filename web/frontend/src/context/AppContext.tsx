@@ -154,8 +154,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   satAudioRef.current = satAudio;
   const engModeRef = useRef(engMode);
   engModeRef.current = engMode;
+  const activeTabRef = useRef<NavTab>(activeTab);
+  activeTabRef.current = activeTab;
   const tRef = useRef(t);
   tRef.current = t;
+
+  const sendClientState = useCallback((tab?: NavTab, visible?: boolean) => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    try {
+      ws.send(
+        JSON.stringify({
+          type: 'client_state',
+          tab: tab ?? activeTabRef.current,
+          visible: visible ?? document.visibilityState === 'visible',
+        })
+      );
+    } catch {
+      // ignore send errors while closing
+    }
+  }, []);
 
   const updateWsStatus = useCallback((next: WsStatus) => {
     wsStatusRef.current = next;
@@ -182,18 +200,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         notify(tRef.current('toast.engHint'), 'warning');
         return;
       }
+      activeTabRef.current = tab;
       setActiveTabState(tab);
+      sendClientState(tab, document.visibilityState === 'visible');
     },
-    [notify]
+    [notify, sendClientState]
   );
 
-  const setEngMode = useCallback((v: boolean) => {
-    engModeRef.current = v;
-    setEngModeState(v);
-    if (!v) {
-      setActiveTabState((prev) => (prev === 'eng' ? 'live' : prev));
-    }
-  }, []);
+  const setEngMode = useCallback(
+    (v: boolean) => {
+      engModeRef.current = v;
+      setEngModeState(v);
+      if (!v && activeTabRef.current === 'eng') {
+        activeTabRef.current = 'live';
+        setActiveTabState('live');
+        sendClientState('live', document.visibilityState === 'visible');
+      }
+    },
+    [sendClientState]
+  );
 
   const cycleThemePref = useCallback(() => {
     setThemePref((prev) => {
@@ -272,6 +297,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     ws.onopen = () => {
       backoffMsRef.current = 1500;
       updateWsStatus('live');
+      sendClientState(activeTabRef.current, document.visibilityState === 'visible');
     };
     ws.onmessage = (ev) => {
       try {
@@ -307,7 +333,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       backoffMsRef.current = Math.min(15000, Math.round(delay * 1.8));
       reconnectTimerRef.current = window.setTimeout(connectWs, delay);
     };
-  }, [ingestTelemetry, notify, updateWsStatus]);
+  }, [ingestTelemetry, notify, sendClientState, updateWsStatus]);
 
   const reloadBootstrapRef = useRef<(reconnectSocket?: boolean) => Promise<void>>(async () => {});
 
@@ -371,7 +397,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     };
     const handleVisibility = () => {
-      if (document.visibilityState === 'visible') {
+      const vis = document.visibilityState === 'visible';
+      sendClientState(activeTabRef.current, vis);
+      if (vis) {
         handleNetworkRecover();
       }
     };
@@ -389,7 +417,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       wsRef.current?.close();
     };
-  }, [connectWs, ingestTelemetry, reloadBootstrap, updateWsStatus]);
+  }, [connectWs, ingestTelemetry, reloadBootstrap, sendClientState, updateWsStatus]);
 
   const submitPin = useCallback(
     (pin: string) => {

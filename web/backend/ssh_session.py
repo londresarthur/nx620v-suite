@@ -32,6 +32,22 @@ _ASKPASS_FILES: Set[str] = set()
 _ASKPASS_LOCK = threading.Lock()
 _KNOWN_HOSTS_LOCK = threading.Lock()
 
+# `/usr/sbin/mobile_cli send_at_cmd` cria 2 sockets Unix em `/var/tmp/mp_clnt_<pid>{,_resp}`
+# e nunca os remove ao encerrar. Este helper em BusyBox `ash` puro remove apenas sockets
+# cujo PID já morreu (`! -d /proc/$pid`), preservando daemons ativos (`thermal_engine`, `mobiledog`, etc.).
+MP_CLNT_CLEANUP_SH = (
+    '_rm=""; _n=0; '
+    'for _s in /var/tmp/mp_clnt_*; do '
+    '[ -e "$_s" ] || break; '
+    '_p="${_s#/var/tmp/mp_clnt_}"; _p="${_p%_resp}"; '
+    'case "$_p" in ""|*[!0-9]*) continue;; esac; '
+    '[ -d "/proc/$_p" ] && continue; '
+    '_rm="$_rm $_s"; _n=$((_n+1)); '
+    'if [ "$_n" -ge 80 ]; then rm -f $_rm; _rm=""; _n=0; fi; '
+    'done; '
+    '[ -n "$_rm" ] && rm -f $_rm'
+)
+
 
 def clear_known_host(host: str, port: int = 22) -> bool:
     """Remove entradas pinadas de `host` em `web/data/known_hosts` (útil após reboot/restart do Dropbear)."""
@@ -221,6 +237,7 @@ class PersistentSSHBridge:
         self._askpass_path: Optional[str] = None
         self.connected = False
         self.last_error = ""
+        self._last_force_restart_ts: float = 0.0
 
     def configure(self, host: str, password: str, user: str = "admin", port: int = 22) -> None:
         with self._lock:
@@ -299,11 +316,11 @@ class PersistentSSHBridge:
         self._reader_thread.start()
         self._stderr_thread.start()
 
-        # Sincroniza prompt inicial com marcador único
+        # Sincroniza prompt inicial com marcador único e limpa sockets órfãos de mobile_cli
         marker = f"__INIT_{uuid.uuid4().hex[:8]}__"
         assert proc.stdin is not None
         try:
-            proc.stdin.write(f"echo {marker}\n".encode("utf-8"))
+            proc.stdin.write(f"{MP_CLNT_CLEANUP_SH}\necho {marker}\n".encode("utf-8"))
             proc.stdin.flush()
         except Exception as exc:
             err = self._stderr_summary() or str(exc)
@@ -357,7 +374,12 @@ class PersistentSSHBridge:
                             if _is_auth_error(str(exc_mid)):
                                 self.last_error = str(exc_mid)
                                 raise
-                            # Fallback: reinicia Dropbear somente se continuar recusando
+                            # Fallback: reinicia Dropbear somente se continuar recusando (com cooldown de 60s para evitar escritas repetidas em flash)
+                            now_ts = time.time()
+                            if (now_ts - self._last_force_restart_ts) < 60.0:
+                                self.last_error = str(exc_mid)
+                                raise
+                            self._last_force_restart_ts = now_ts
                             if SSH_STRICT_HOST_KEY:
                                 clear_known_host(self.host, self.port)
                             self.api.ensure_ssh_enabled(lifetime=7200, force_restart=True)
@@ -453,6 +475,7 @@ class PersistentSSHBridge:
             parts.append(f'echo "__ATB_{idx}__"; /usr/sbin/mobile_cli send_at_cmd {q}; echo "__ATE_{idx}__"')
             if sleep_after and idx in sleep_after:
                 parts.append(f"sleep {float(sleep_after[idx]):.2f}")
+        parts.append(MP_CLNT_CLEANUP_SH)
         raw = self.run_shell("\n".join(parts), timeout=timeout, retry=retry)
         results: List[str] = []
         for idx in range(len(commands)):

@@ -94,12 +94,28 @@ esim_svc = EsimService(ssh_bridge)
 class RuntimeState:
     def __init__(self) -> None:
         self.ws_clients: Set[WebSocket] = set()
+        self.ws_client_meta: Dict[WebSocket, Dict[str, Any]] = {}
         self.last_telemetry: Dict[str, Any] = {}
         self.ubus_events: Deque[Dict[str, Any]] = deque(maxlen=150)
         self.recording_session_id: Optional[int] = None
         self.poll_interval: float = float(_cfg.get("poll_interval_sec", "2.0") or 2.0)
         self.loop: Optional[asyncio.AbstractEventLoop] = None
         self.poll_task: Optional[asyncio.Task] = None
+        self.wake_event: Optional[asyncio.Event] = None
+        self._ubus_idle_since: Optional[float] = None
+        self._last_tower_key: Optional[tuple] = None
+        self._cached_towers: List[Dict[str, Any]] = []
+
+    def visible_tabs(self) -> Set[str]:
+        return {
+            str(meta.get("tab") or "live")
+            for ws, meta in list(self.ws_client_meta.items())
+            if ws in self.ws_clients and meta.get("visible", True)
+        }
+
+    def wake(self) -> None:
+        if self.wake_event is not None:
+            self.wake_event.set()
 
 
 state = RuntimeState()
@@ -110,23 +126,49 @@ def _on_ubus_event(topic: str, raw_line: str) -> None:
     state.ubus_events.append(evt)
     starlink_svc.on_ubus_event(topic, raw_line)
     if state.loop and state.ws_clients:
-        asyncio.run_coroutine_threadsafe(_broadcast({"type": "ubus", "event": evt}), state.loop)
+        # Envia eventos ubus apenas para abas visíveis em Engenharia (não desperdiça tráfego nas demais abas)
+        asyncio.run_coroutine_threadsafe(_broadcast({"type": "ubus", "event": evt}, only_tabs={"eng"}), state.loop)
 
 
 ubus_listener = UbusListenerThread(ssh_bridge, _on_ubus_event)
 sys_svc.on_restart_ubus = ubus_listener.restart
 
 
-async def _broadcast(msg: Dict[str, Any]) -> None:
+def _sync_ubus_listener_demand(need_ubus: bool, now: float) -> None:
+    """Mantém `ubus listen` ativo apenas quando Starlink D2D está armado ou Engenharia está visível."""
+    if need_ubus:
+        state._ubus_idle_since = None
+        if not ubus_listener.running and not (ubus_listener._thread and ubus_listener._thread.is_alive()):
+            ubus_listener.start()
+        return
+    if ubus_listener._thread and ubus_listener._thread.is_alive():
+        if state._ubus_idle_since is None:
+            state._ubus_idle_since = now
+        elif (now - state._ubus_idle_since) >= 15.0:
+            state._ubus_idle_since = None
+            ubus_listener.stop()
+    else:
+        state._ubus_idle_since = None
+
+
+async def _broadcast(msg: Dict[str, Any], only_tabs: Optional[Set[str]] = None) -> None:
     dead: List[WebSocket] = []
     payload = json.dumps(msg, ensure_ascii=False)
     for ws in list(state.ws_clients):
+        meta = state.ws_client_meta.get(ws) or {"tab": "live", "visible": True}
+        if only_tabs is not None:
+            if not meta.get("visible", True) or str(meta.get("tab") or "live") not in only_tabs:
+                continue
+        elif not meta.get("visible", True):
+            # Não desperdiça serialização/push em abas ocultas em segundo plano
+            continue
         try:
             await ws.send_text(payload)
         except Exception:
             dead.append(ws)
     for ws in dead:
         state.ws_clients.discard(ws)
+        state.ws_client_meta.pop(ws, None)
 
 
 async def _collect_full_telemetry(
@@ -135,8 +177,28 @@ async def _collect_full_telemetry(
     include_at: bool,
     run_guards: bool = True,
     include_ca: bool = True,
+    *,
+    include_bands: Optional[bool] = None,
+    extra_scope: Optional[str] = None,
+    include_wifi: bool = True,
+    include_thermals: bool = True,
+    include_throttling: bool = True,
+    include_sys_net: bool = True,
+    estimate_towers: bool = True,
 ) -> Dict[str, Any]:
-    tel = await asyncio.to_thread(modem_svc.collect_telemetry, include_web, include_extra, include_at, include_ca)
+    tel = await asyncio.to_thread(
+        modem_svc.collect_telemetry,
+        include_web,
+        include_extra,
+        include_at,
+        include_ca,
+        include_bands=include_bands,
+        extra_scope=extra_scope,
+        include_wifi=include_wifi,
+        include_thermals=include_thermals,
+        include_throttling=include_throttling,
+        include_sys_net=include_sys_net,
+    )
     sys_up = (tel.get("system") or {}).get("uptime_sec")
     dev_up = sys_up if sys_up is not None else (tel.get("web") or {}).get("device", {}).get("upTime")
     up_int = int(dev_up) if str(dev_up if dev_up is not None else "").isdigit() else None
@@ -160,24 +222,51 @@ async def _collect_full_telemetry(
     tel["recording_session_id"] = state.recording_session_id
     tel["ubus_running"] = ubus_listener.running
 
-    # Estimativa de torre Anatel se antena configurada e não estiver no satélite
-    s_cfg = await asyncio.to_thread(db.get_settings)
-    lat_s, lon_s = s_cfg.get("antenna_lat", ""), s_cfg.get("antenna_lon", "")
-    serving = tel.get("serving")
-    if lat_s and lon_s and serving and not sl_status.get("satellite_detected"):
-        try:
-            est = await asyncio.to_thread(
-                anatel_svc.estimate_serving_tower,
-                float(lat_s),
-                float(lon_s),
+    # Estimativa de torre Anatel sob demanda (somente em Visão Geral / Anatel) com cache por célula servidora
+    if estimate_towers:
+        s_cfg = await asyncio.to_thread(db.get_settings)
+        lat_s, lon_s = s_cfg.get("antenna_lat", ""), s_cfg.get("antenna_lon", "")
+        serving = tel.get("serving")
+        if lat_s and lon_s and serving and not sl_status.get("satellite_detected"):
+            tkey = (
+                lat_s,
+                lon_s,
                 serving.get("operator") or "",
                 serving.get("rat_name") or "",
                 serving.get("band") or "",
             )
-            tel["estimated_towers"] = est[:5]
-        except Exception:
+            if tkey != state._last_tower_key:
+                try:
+                    est = await asyncio.to_thread(
+                        anatel_svc.estimate_serving_tower,
+                        float(lat_s),
+                        float(lon_s),
+                        tkey[2],
+                        tkey[3],
+                        tkey[4],
+                    )
+                    state._cached_towers = est[:5]
+                    state._last_tower_key = tkey
+                except Exception:
+                    state._cached_towers = []
+            tel["estimated_towers"] = state._cached_towers
+        else:
             tel["estimated_towers"] = []
+    elif state._cached_towers:
+        tel["estimated_towers"] = state._cached_towers
     return tel
+
+
+async def _wait_or_wake(seconds: float) -> None:
+    if state.wake_event is None:
+        await asyncio.sleep(seconds)
+        return
+    try:
+        await asyncio.wait_for(state.wake_event.wait(), timeout=seconds)
+    except asyncio.TimeoutError:
+        pass
+    finally:
+        state.wake_event.clear()
 
 
 async def _telemetry_loop() -> None:
@@ -185,29 +274,138 @@ async def _telemetry_loop() -> None:
     while True:
         try:
             now = time.time()
-            has_ui = bool(state.ws_clients) or (state.recording_session_id is not None) or starlink_svc.active
-            # Sem UI conectada: apenas polling passivo (/proc + /sys + fan/guards) a cada 5s, ZERO acesso AT/MIPC!
-            if not has_ui:
-                interval = 5.0
-                include_at = False
-                include_extra = False
-            elif starlink_svc.active:
+            vis_tabs = state.visible_tabs()
+            has_visible_ui = bool(vis_tabs)
+            recording_on = state.recording_session_id is not None
+            starlink_on = starlink_svc.active
+            fan_active = fan_svc.config.get("mode") in ("manual", "curve")
+            guards_active = (
+                wifi_svc.is_guard_enabled()
+                or sys_svc.is_boot_reapply_enabled()
+                or bool(fan_svc.config.get("boot_reapply", False))
+            )
+
+            # ubus listen sob demanda (somente Starlink ativo ou aba Engenharia visível)
+            await asyncio.to_thread(_sync_ubus_listener_demand, starlink_on or ("eng" in vis_tabs), now)
+
+            # Modo 1: 100% ocioso (sem aba visível, sem gravação, sem Starlink, cooler em factory)
+            if not has_visible_ui and not recording_on and not starlink_on and not fan_active:
+                if guards_active:
+                    # Apenas 1 `read` em `/proc/uptime` a cada 15s (0 forks, 0 AT, 0 iwpriv) para detectar reboot
+                    up_int = await asyncio.to_thread(modem_svc.read_uptime_only)
+                    if up_int is not None:
+                        await asyncio.to_thread(fan_svc.evaluate_telemetry, {}, "", "", up_int)
+                        await asyncio.to_thread(wifi_svc.check_and_enforce_160mhz, up_int)
+                        await asyncio.to_thread(sys_svc.check_and_reapply_on_boot, up_int)
+                # Sem guards ativos: repouso absoluto (ZERO comandos ao roteador até o usuário abrir/voltar à aba!)
+                await _wait_or_wake(15.0)
+                continue
+
+            # Modo 2: Segundo plano com apenas controle térmico do cooler ativo (manual/curva)
+            if not has_visible_ui and not recording_on and not starlink_on and fan_active:
+                include_wifi_bg = (now - modem_svc._last_wifi_ts) >= 15.0
+                tel = await _collect_full_telemetry(
+                    include_web=False,
+                    include_extra=False,
+                    include_at=False,
+                    run_guards=guards_active,
+                    include_ca=False,
+                    include_bands=False,
+                    extra_scope="none",
+                    include_wifi=include_wifi_bg,
+                    include_thermals=True,
+                    include_throttling=False,
+                    include_sys_net=False,
+                    estimate_towers=False,
+                )
+                if state.last_telemetry:
+                    merged = dict(state.last_telemetry)
+                    merged["ts"] = tel["ts"]
+                    merged["thermals"] = tel["thermals"]
+                    merged["fan"] = tel["fan"]
+                    if include_wifi_bg:
+                        merged["wifi_live"] = tel["wifi_live"]
+                        merged["wifi_radios"] = tel["wifi_radios"]
+                    if tel.get("system", {}).get("uptime_sec") is not None:
+                        merged_sys = dict(merged.get("system") or {})
+                        merged_sys["uptime_sec"] = tel["system"]["uptime_sec"]
+                        merged["system"] = merged_sys
+                    state.last_telemetry = merged
+                else:
+                    state.last_telemetry = tel
+                tick += 1
+                await _wait_or_wake(5.0)
+                continue
+
+            # Modo 3: UI visível, gravação ou Starlink D2D ativo — coleta estritamente sob demanda por aba
+            if starlink_on:
                 interval = 2.0
                 include_at = True
-                include_extra = False
+                include_ca = False
+                include_bands = ("radio" in vis_tabs) and (
+                    not modem_svc.has_cached_bands() or (now - modem_svc._last_bands_ts) >= 60.0
+                )
+                extra_scope = "none"
+                include_wifi = bool(vis_tabs & {"live", "wifi"} or fan_active) and (
+                    (now - modem_svc._last_wifi_ts) >= 10.0
+                )
+                include_thermals = has_visible_ui or recording_on or fan_active
+                include_throttling = has_visible_ui and ((now - modem_svc._last_throt_ts) >= 10.0)
+                estimate_towers = bool(vis_tabs & {"live", "anatel"})
             else:
                 interval = max(2.0, min(15.0, state.poll_interval))
-                # AT leve no máximo a cada 15s (evita saturar ttyCMIPC6 / atcid e derrubar 5G!)
-                include_at = (not esim_svc.busy) and (now - modem_svc._last_at_ts) >= 15.0
-                # RF extra (QNWCFG/MIMO/ESBP) no máximo a cada 60s e nunca no 1º tick de boot
-                include_extra = (tick > 0) and ((now - modem_svc._last_extra_ts) >= 60.0)
+                want_cell = recording_on or bool(vis_tabs & {"live", "starlink", "radio", "anatel"})
+                include_at = (not esim_svc.busy) and want_cell and (
+                    (modem_svc._last_at_ts == 0.0) or ((now - modem_svc._last_at_ts) >= 15.0)
+                )
+                include_ca = include_at and (recording_on or ("live" in vis_tabs))
+                include_bands = (not esim_svc.busy) and ("radio" in vis_tabs) and (
+                    (not modem_svc.has_cached_bands()) or ((now - modem_svc._last_bands_ts) >= 60.0)
+                )
+
+                # RF extra dividido por aba: ZERO comandos desperdiçados fora da aba que exibe!
+                need_ov_extra = (
+                    (not esim_svc.busy)
+                    and ("live" in vis_tabs)
+                    and ((modem_svc._last_extra_overview_ts == 0.0) or ((now - modem_svc._last_extra_overview_ts) >= 60.0))
+                )
+                need_mimo_extra = (
+                    (not esim_svc.busy)
+                    and ("mimo" in vis_tabs)
+                    and ((modem_svc._last_extra_mimo_ts == 0.0) or ((now - modem_svc._last_extra_mimo_ts) >= 30.0))
+                )
+                if need_ov_extra and need_mimo_extra:
+                    extra_scope = "all"
+                elif need_ov_extra:
+                    extra_scope = "overview"
+                elif need_mimo_extra:
+                    extra_scope = "mimo"
+                else:
+                    extra_scope = "none"
+
+                # Wi-Fi `iwpriv stat` no máximo a cada 10s e apenas em Visão Geral / Wi-Fi / cooler ativo
+                include_wifi = bool(vis_tabs & {"live", "wifi"} or fan_active) and (
+                    (modem_svc._last_wifi_ts == 0.0) or ((now - modem_svc._last_wifi_ts) >= 10.0)
+                )
+                include_thermals = bool(vis_tabs & {"live", "hardware", "wifi"}) or recording_on or fan_active
+                include_throttling = has_visible_ui and (
+                    (modem_svc._last_throt_ts == 0.0) or ((now - modem_svc._last_throt_ts) >= 10.0)
+                )
+                estimate_towers = bool(vis_tabs & {"live", "anatel"})
 
             tel = await _collect_full_telemetry(
                 include_web=False,
-                include_extra=include_extra,
+                include_extra=False,
                 include_at=include_at,
-                run_guards=True,
-                include_ca=include_at and (not starlink_svc.active),
+                run_guards=guards_active,
+                include_ca=include_ca,
+                include_bands=include_bands,
+                extra_scope=extra_scope,
+                include_wifi=include_wifi,
+                include_thermals=include_thermals,
+                include_throttling=include_throttling,
+                include_sys_net=True,
+                estimate_towers=estimate_towers,
             )
             state.last_telemetry = tel
 
@@ -252,23 +450,26 @@ async def _telemetry_loop() -> None:
                     },
                 )
 
-            if state.ws_clients:
+            if state.ws_clients and has_visible_ui:
                 await _broadcast({"type": "telemetry", "data": tel})
             tick += 1
-            await asyncio.sleep(interval)
+            await _wait_or_wake(interval)
         except asyncio.CancelledError:
             break
         except Exception as exc:
             err_payload = {"type": "error", "ts": time.time(), "message": str(exc)}
             if state.ws_clients:
                 await _broadcast(err_payload)
-            await asyncio.sleep(3.0)
+            await _wait_or_wake(3.0)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     state.loop = asyncio.get_running_loop()
-    ubus_listener.start()
+    state.wake_event = asyncio.Event()
+    # Só inicia ubus listen no boot se Starlink D2D já estiver armado (demais casos sob demanda na aba Engenharia)
+    if starlink_svc.active:
+        ubus_listener.start()
     state.poll_task = asyncio.create_task(_telemetry_loop())
     try:
         yield
@@ -658,6 +859,9 @@ async def update_settings(req: SettingsUpdate):
         pwd = saved.get("admin_pass") or DEFAULT_ADMIN_PASS
         api_client.configure(host, pwd, "admin")
         ssh_bridge.configure(host, pwd, "admin")
+    if "antenna_lat" in updates or "antenna_lon" in updates:
+        state._last_tower_key = None
+        state.wake()
     return {"ok": True}
 
 
@@ -665,12 +869,21 @@ async def update_settings(req: SettingsUpdate):
 async def get_telemetry_now(fresh: bool = False):
     if fresh or not state.last_telemetry:
         try:
+            vis_tabs = state.visible_tabs()
+            extra_scope = "all" if fresh else ("mimo" if "mimo" in vis_tabs else "none")
             tel = await _collect_full_telemetry(
                 include_web=False,
                 include_extra=fresh,
                 include_at=True,
                 run_guards=False,
                 include_ca=not starlink_svc.active,
+                include_bands=fresh or ("radio" in vis_tabs),
+                extra_scope=extra_scope,
+                include_wifi=True,
+                include_thermals=True,
+                include_throttling=True,
+                include_sys_net=True,
+                estimate_towers=True,
             )
             state.last_telemetry = tel
         except Exception as exc:
@@ -686,19 +899,36 @@ async def ws_telemetry(ws: WebSocket, pin: Optional[str] = Query(default=None)):
         return
     await ws.accept()
     state.ws_clients.add(ws)
+    state.ws_client_meta[ws] = {"tab": "live", "visible": True}
+    state.wake()
     try:
         if state.last_telemetry:
             await ws.send_text(json.dumps({"type": "telemetry", "data": state.last_telemetry}, ensure_ascii=False))
-        for evt in list(state.ubus_events)[-20:]:
-            await ws.send_text(json.dumps({"type": "ubus", "event": evt}, ensure_ascii=False))
         while True:
             msg = await ws.receive_text()
             if msg == "ping":
                 await ws.send_text('{"type":"pong"}')
+                continue
+            if msg.startswith("{"):
+                try:
+                    data = json.loads(msg)
+                except Exception:
+                    continue
+                if isinstance(data, dict) and data.get("type") == "client_state":
+                    prev = state.ws_client_meta.get(ws) or {"tab": "live", "visible": True}
+                    new_tab = str(data.get("tab") or prev.get("tab") or "live")[:24]
+                    new_vis = bool(data.get("visible", True))
+                    state.ws_client_meta[ws] = {"tab": new_tab, "visible": new_vis}
+                    if new_vis and new_tab == "eng" and (prev.get("tab") != "eng" or not prev.get("visible")):
+                        for evt in list(state.ubus_events)[-20:]:
+                            await ws.send_text(json.dumps({"type": "ubus", "event": evt}, ensure_ascii=False))
+                    if new_vis and (new_tab != prev.get("tab") or not prev.get("visible")):
+                        state.wake()
     except WebSocketDisconnect:
         pass
     finally:
         state.ws_clients.discard(ws)
+        state.ws_client_meta.pop(ws, None)
 
 
 @app.websocket("/ws/terminal")
@@ -730,12 +960,17 @@ async def ws_terminal(
 
 @app.post("/api/starlink/activate", dependencies=[Depends(check_pin)])
 async def starlink_activate(req: StarlinkActivateReq):
-    return await asyncio.to_thread(starlink_svc.activate, req.model_dump())
+    res = await asyncio.to_thread(starlink_svc.activate, req.model_dump())
+    ubus_listener.start()
+    state.wake()
+    return res
 
 
 @app.post("/api/starlink/restore", dependencies=[Depends(check_pin)])
 async def starlink_restore(target_rat: str = Query(default="5g")):
-    return await asyncio.to_thread(starlink_svc.restore_normal, target_rat)
+    res = await asyncio.to_thread(starlink_svc.restore_normal, target_rat)
+    state.wake()
+    return res
 
 
 @app.get("/api/starlink/status", dependencies=[Depends(check_pin)])
@@ -909,7 +1144,7 @@ async def fan_status():
 
 @app.post("/api/fan/config", dependencies=[Depends(check_pin)])
 async def fan_config(req: FanConfigReq):
-    return await asyncio.to_thread(
+    res = await asyncio.to_thread(
         fan_svc.set_mode,
         req.mode,
         req.manual_gear,
@@ -918,11 +1153,14 @@ async def fan_config(req: FanConfigReq):
         req.temp_turbo,
         req.hysteresis,
     )
+    state.wake()
+    return res
 
 
 @app.post("/api/fan/boot-reapply", dependencies=[Depends(check_pin)])
 async def fan_boot_reapply(req: BootReapplyReq):
     fan_st = await asyncio.to_thread(fan_svc.set_boot_reapply, req.enabled)
+    state.wake()
     return {"fan": fan_st, "boot_all": _get_boot_all_status()}
 
 
@@ -970,7 +1208,9 @@ async def wifi_revert_160_ram():
 
 @app.post("/api/wifi/guard-160", dependencies=[Depends(check_pin)])
 async def wifi_guard_160(req: WifiGuard160Req):
-    return await asyncio.to_thread(wifi_svc.set_160_guard, req.enabled, req.channel)
+    res = await asyncio.to_thread(wifi_svc.set_160_guard, req.enabled, req.channel)
+    state.wake()
+    return res
 
 
 @app.post("/api/wifi/ssid", dependencies=[Depends(check_pin)])
@@ -1198,6 +1438,7 @@ async def suites_boot_reapply_status():
 @app.post("/api/suites/boot-reapply", dependencies=[Depends(check_pin)])
 async def suites_boot_reapply_toggle(req: BootReapplyReq):
     br = await asyncio.to_thread(sys_svc.set_boot_reapply, req.enabled)
+    state.wake()
     return {**br, "boot_all": _get_boot_all_status()}
 
 
@@ -1376,6 +1617,7 @@ async def suites_boot_all_toggle(req: BootReapplyReq):
     br = await asyncio.to_thread(sys_svc.set_boot_reapply, req.enabled)
     wg = await asyncio.to_thread(wifi_svc.set_160_guard, req.enabled)
     fn = await asyncio.to_thread(fan_svc.set_boot_reapply, req.enabled)
+    state.wake()
     return {
         "enabled": req.enabled,
         "boot_all": _get_boot_all_status(),
@@ -1543,6 +1785,7 @@ async def session_start(name: str = Query(default="Sessão RF")):
         await asyncio.to_thread(db.stop_session, state.recording_session_id)
     sid = await asyncio.to_thread(db.start_session, name)
     state.recording_session_id = sid
+    state.wake()
     return {"session_id": sid, "sessions": await asyncio.to_thread(db.list_sessions)}
 
 

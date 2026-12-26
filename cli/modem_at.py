@@ -294,6 +294,18 @@ class RG500LModem:
             if sleep_after and idx in sleep_after:
                 script.append(f"sleep {sleep_after[idx]}")
 
+        # Limpa sockets Unix órfãos (/var/tmp/mp_clnt_<pid>{,_resp}) deixados pelo mobile_cli
+        script.append(
+            '_rm=""; _n=0; '
+            'for _s in /var/tmp/mp_clnt_*; do '
+            '[ -e "$_s" ] || break; '
+            '_p="${_s#/var/tmp/mp_clnt_}"; _p="${_p%_resp}"; '
+            'case "$_p" in ""|*[!0-9]*) continue;; esac; '
+            '[ -d "/proc/$_p" ] && continue; '
+            '_rm="$_rm $_s"; _n=$((_n+1)); '
+            'if [ "$_n" -ge 80 ]; then rm -f $_rm; _rm=""; _n=0; fi; '
+            'done; [ -n "$_rm" ] && rm -f $_rm'
+        )
         raw = self._run_ssh_script(script)
         results: List[str] = []
         for idx in range(len(commands)):

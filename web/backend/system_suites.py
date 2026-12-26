@@ -677,6 +677,11 @@ class SystemSuitesService:
 
     # --- Auto-Reaplicação Pós-Reboot ---
 
+    def is_boot_reapply_enabled(self) -> bool:
+        with self._lock:
+            s = self.db.get_settings() if self.db else {}
+            return s.get("boot_reapply_enabled") == "1"
+
     def get_boot_reapply_status(self) -> Dict[str, Any]:
         with self._lock:
             s = self.db.get_settings() if self.db else {}

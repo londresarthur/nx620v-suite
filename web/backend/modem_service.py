@@ -27,7 +27,7 @@ from .rf_calc import (
     parse_cell_id_to_enb,
     plmn_to_operator,
 )
-from .ssh_session import PersistentSSHBridge
+from .ssh_session import MP_CLNT_CLEANUP_SH, PersistentSSHBridge
 from .tplink_api import TPLinkGDPRClient
 
 logger = logging.getLogger(__name__)
@@ -639,9 +639,32 @@ class ModemService:
         self._lock = threading.RLock()
         self._last_web_ts = 0.0
         self._last_at_ts = 0.0
+        self._last_bands_ts = 0.0
+        self._last_extra_overview_ts = 0.0
+        self._last_extra_mimo_ts = 0.0
         self._last_extra_ts = 0.0
+        self._last_wifi_ts = 0.0
+        self._last_throt_ts = 0.0
         self._at_updated_at = 0.0
         self._cached_web: Dict[str, Any] = {}
+        self._cached_wifi_live: Dict[str, Dict[str, Any]] = {
+            "ra0": {"temp_c": None, "util_pct": None, "util_raw": None, "tx_per": None, "rx_per": None},
+            "rai0": {"temp_c": None, "util_pct": None, "util_raw": None, "tx_per": None, "rx_per": None},
+        }
+        self._cached_wifi_radios: List[Dict[str, Any]] = []
+        self._cached_throttling: Dict[str, Any] = {
+            "state": "unknown",
+            "active": False,
+            "active_count": 0,
+            "total_devices": 0,
+            "active_labels": [],
+            "trm_warnings": [],
+            "cpu_hw_max_mhz": None,
+            "cpu_scaling_max_mhz": None,
+            "cpu_capped": False,
+            "devices": [],
+        }
+        self._cached_thermals: Dict[str, Optional[float]] = {}
         self._cached_at: Dict[str, Any] = {
             "rat_active": None,
             "rat_pref": None,
@@ -664,7 +687,23 @@ class ModemService:
         self._prev_cpu: Optional[tuple[int, int]] = None
         self._prev_net: Optional[tuple[float, int, int]] = None
 
-    # --- Telemetria unificada segura (100% SSH: passiva /proc+/sys + AT espaçado, ZERO polling HTTP) ---
+    # --- Telemetria sob demanda (100% SSH, zero forks extras e limpeza de /var/tmp/mp_clnt_*) ---
+
+    def has_cached_bands(self) -> bool:
+        with self._lock:
+            return bool(self._cached_at.get("bands"))
+
+    def read_uptime_only(self) -> Optional[int]:
+        """Leitura ultraleve (0 forks externos) usada no modo ocioso apenas para detectar reboot."""
+        with self._lock:
+            raw = self.ssh.run_shell("read -r _u _ < /proc/uptime 2>/dev/null; echo $_u", timeout=8.0, retry=True)
+            tok = (raw or "").strip().split()
+            if tok:
+                try:
+                    return int(float(tok[0]))
+                except ValueError:
+                    return None
+            return None
 
     def collect_telemetry(
         self,
@@ -672,33 +711,70 @@ class ModemService:
         include_extra_rf: bool = False,
         include_at: bool = True,
         include_ca: bool = True,
+        *,
+        include_bands: Optional[bool] = None,
+        extra_scope: Optional[str] = None,
+        include_wifi: bool = True,
+        include_thermals: bool = True,
+        include_throttling: bool = True,
+        include_sys_net: bool = True,
     ) -> Dict[str, Any]:
         with self._lock:
             ts = time.time()
-            # Leitura passiva 100% Linux/sysfs (ZERO acesso ao barramento MIPC/atcid e ZERO login HTTP!)
-            shell_parts = [
-                'echo "__B_WANIF__"; awk \'$2=="00000000" {print $1; exit}\' /proc/net/route 2>/dev/null || true',
-                'echo "__B_IP__"; for c in /sys/class/net/ccmni*; do [ -d "$c" ] || continue; n=$(basename "$c"); out=$(/sbin/ifconfig "$n" 2>/dev/null | grep -E "inet |inet6 "); [ -n "$out" ] && echo "IF=$n" && echo "$out"; done',
-                'echo "__B_MDOG__"; p=$(pidof mobiledog 2>/dev/null | awk \'{print $1}\'); if [ -n "$p" ]; then st=$(awk \'{print $3}\' /proc/$p/stat 2>/dev/null || echo "?"); echo "$p:$st"; fi',
-                'echo "__B_THERM__"; for z in /sys/class/thermal/thermal_zone*; do [ -d "$z" ] && echo "$(basename $z):$(cat $z/type 2>/dev/null):$(cat $z/temp 2>/dev/null)"; done',
-                'echo "__B_SYS__"; head -n 1 /proc/stat; grep -E "^(MemTotal|MemFree|MemAvailable|Buffers|Cached):" /proc/meminfo; grep -E "ccmni[0-9]+:" /proc/net/dev 2>/dev/null || true; echo "UPTIME:$(cat /proc/uptime 2>/dev/null)"; echo "CPU_KHZ:$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null)"; echo "CPU_GOV:$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)"; echo "CT_CNT:$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null)"; echo "CT_MAX:$(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null)"',
-                'echo "__B_PORTS__"; for p in eth0 eth1 ra0 rai0 ccmni2 ccmni3; do echo "$p:$(cat /sys/class/net/$p/operstate 2>/dev/null):$(cat /sys/class/net/$p/carrier 2>/dev/null)"; done',
+            # Compatibilidade retroativa: `extra_scope` sobrepõe `include_extra_rf` quando informado
+            if extra_scope is None:
+                eff_extra_scope = "all" if include_extra_rf else "none"
+            else:
+                eff_extra_scope = extra_scope
+            eff_include_bands = include_at if include_bands is None else bool(include_bands)
+
+            # Leitura passiva otimizada usando builtins do BusyBox `ash` (`read -r`, `${var##*/}`)
+            # para evitar ~130 forks externos por tick no roteador.
+            shell_parts: List[str] = [
+                'echo "__B_UP__"; _u=""; read -r _u _ < /proc/uptime 2>/dev/null; echo "$_u"',
                 'echo "__B_FAN__"; grep "^FAN" /proc/tp_led 2>/dev/null || true',
-                'echo "__B_FANRPM__"; cat /proc/fan-speed/*/speed 2>/dev/null || true',
-                'echo "__B_THROT__"; for c in /sys/class/thermal/cooling_device*; do [ -d "$c" ] && echo "$(basename $c):$(cat $c/type 2>/dev/null):$(cat $c/cur_state 2>/dev/null):$(cat $c/max_state 2>/dev/null)"; done; echo "CPU_MAX_HW:$(cat /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq 2>/dev/null)"; echo "CPU_MAX_CUR:$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq 2>/dev/null)"',
-                'echo "__B_WSTAT0__"; /usr/sbin/iwpriv ra0 stat 2>/dev/null | grep -E "CurrentTemperature|Channel Utilization|PER=" || true',
-                'echo "__B_WSTAT1__"; /usr/sbin/iwpriv rai0 stat 2>/dev/null | grep -E "CurrentTemperature|Channel Utilization|PER=" || true',
-                'echo "__B_WDAT0__"; grep -E "^(Channel|HT_BW|VHT_BW|TxPower|SSID1)=" /var/Wireless/RT2860AP/mt7915.dbdc.b0.dat 2>/dev/null || true',
-                'echo "__B_WDAT1__"; grep -E "^(Channel|HT_BW|VHT_BW|TxPower|SSID1)=" /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat 2>/dev/null || true',
-                'echo "__B_IWCFG0__"; /usr/sbin/iwconfig ra0 2>/dev/null | grep -E "ESSID:|Channel=" || true',
-                'echo "__B_IWCFG1__"; /usr/sbin/iwconfig rai0 2>/dev/null | grep -E "ESSID:|Channel=" || true',
+                'echo "__B_FANRPM__"; for _f in /proc/fan-speed/*/speed; do [ -r "$_f" ] || break; _v=$(cat "$_f" 2>/dev/null); [ -n "$_v" ] && echo "$_v"; done',
             ]
+            if include_sys_net:
+                shell_parts.extend(
+                    [
+                        'echo "__B_WANIF__"; awk \'$2=="00000000" {print $1; exit}\' /proc/net/route 2>/dev/null || true',
+                        'echo "__B_IP__"; for _c in /sys/class/net/ccmni*; do [ -d "$_c" ] || continue; _fl=""; read -r _fl < "$_c/flags" 2>/dev/null; [ $(( ${_fl:-0} & 1 )) -eq 0 ] && continue; _n="${_c##*/}"; _out=$(/sbin/ifconfig "$_n" 2>/dev/null | grep -E "inet |inet6 "); [ -n "$_out" ] && echo "IF=$_n" && echo "$_out"; done',
+                        'echo "__B_MDOG__"; _p=$(pidof mobiledog 2>/dev/null | awk \'{print $1}\'); if [ -n "$_p" ]; then _st=$(awk \'{print $3}\' /proc/$_p/stat 2>/dev/null || echo "?"); echo "$_p:$_st"; fi',
+                        'echo "__B_SYS__"; _cpu=""; read -r _cpu < /proc/stat 2>/dev/null; echo "$_cpu"; grep -E "^(MemTotal|MemFree|MemAvailable|Buffers|Cached):" /proc/meminfo; grep -E "ccmni[0-9]+:" /proc/net/dev 2>/dev/null || true; _ck=""; _cg=""; read -r _ck < /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null; read -r _cg < /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null; echo "CPU_KHZ:$_ck"; echo "CPU_GOV:$_cg"; echo "CT_CNT:$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null)"; echo "CT_MAX:$(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null)"',
+                        'echo "__B_PORTS__"; for _p in eth0 eth1 ra0 rai0 ccmni2 ccmni3; do _o=""; _c=""; read -r _o < "/sys/class/net/$_p/operstate" 2>/dev/null; read -r _c < "/sys/class/net/$_p/carrier" 2>/dev/null; echo "$_p:$_o:$_c"; done',
+                    ]
+                )
+            if include_thermals:
+                shell_parts.append(
+                    'echo "__B_THERM__"; for _z in /sys/class/thermal/thermal_zone*; do [ -d "$_z" ] || continue; _t=""; _v=""; read -r _t < "$_z/type" 2>/dev/null; read -r _v < "$_z/temp" 2>/dev/null; echo "${_z##*/}:$_t:$_v"; done'
+                )
+            if include_throttling:
+                shell_parts.append(
+                    'echo "__B_THROT__"; for _c in /sys/class/thermal/cooling_device*; do [ -d "$_c" ] || continue; _t=""; _cs=""; _ms=""; read -r _t < "$_c/type" 2>/dev/null; read -r _cs < "$_c/cur_state" 2>/dev/null; read -r _ms < "$_c/max_state" 2>/dev/null; echo "${_c##*/}:$_t:$_cs:$_ms"; done; _hw=""; _cm=""; read -r _hw < /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq 2>/dev/null; read -r _cm < /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq 2>/dev/null; echo "CPU_MAX_HW:$_hw"; echo "CPU_MAX_CUR:$_cm"'
+                )
+            if include_wifi:
+                # Só executa `iwpriv stat` / `iwconfig` nos rádios que estiverem efetivamente UP
+                # (se o Wi-Fi estiver desligado, ZERO ioctls/consultas à MCU N9!)
+                shell_parts.extend(
+                    [
+                        'echo "__B_WSTAT0__"; _o0=""; _c0=""; read -r _o0 < /sys/class/net/ra0/operstate 2>/dev/null; read -r _c0 < /sys/class/net/ra0/carrier 2>/dev/null; if [ "$_o0" = "up" ] || [ "$_c0" = "1" ]; then /usr/sbin/iwpriv ra0 stat 2>/dev/null | grep -E "CurrentTemperature|Channel Utilization|PER=" || true; fi',
+                        'echo "__B_WSTAT1__"; _o1=""; _c1=""; read -r _o1 < /sys/class/net/rai0/operstate 2>/dev/null; read -r _c1 < /sys/class/net/rai0/carrier 2>/dev/null; if [ "$_o1" = "up" ] || [ "$_c1" = "1" ]; then /usr/sbin/iwpriv rai0 stat 2>/dev/null | grep -E "CurrentTemperature|Channel Utilization|PER=" || true; fi',
+                        'echo "__B_WDAT0__"; grep -E "^(Channel|HT_BW|VHT_BW|TxPower|SSID1)=" /var/Wireless/RT2860AP/mt7915.dbdc.b0.dat 2>/dev/null || true',
+                        'echo "__B_WDAT1__"; grep -E "^(Channel|HT_BW|VHT_BW|TxPower|SSID1)=" /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat 2>/dev/null || true',
+                        'echo "__B_IWCFG0__"; if [ "$_o0" = "up" ] || [ "$_c0" = "1" ]; then /usr/sbin/iwconfig ra0 2>/dev/null | grep -E "ESSID:|Channel=" || true; fi',
+                        'echo "__B_IWCFG1__"; if [ "$_o1" = "up" ] || [ "$_c1" = "1" ]; then /usr/sbin/iwconfig rai0 2>/dev/null | grep -E "ESSID:|Channel=" || true; fi',
+                    ]
+                )
             if not self._cached_device_ssh:
                 shell_parts.append(
                     'echo "__B_DEVINFO__"; cat /etc/platform_ver 2>/dev/null || true; echo "---"; cat /etc/vendor_info 2>/dev/null || true'
                 )
-            # Consultas AT leves via mobile_cli send_at_cmd (NUNCA usar mipc_wan_cli --at_cmd!)
+
+            ran_mobile_cli = False
+            # Consultas AT sob demanda via mobile_cli send_at_cmd (NUNCA usar mipc_wan_cli --at_cmd!)
             if include_at:
+                ran_mobile_cli = True
                 shell_parts.extend(
                     [
                         'echo "__B_ERAT__"; /usr/sbin/mobile_cli send_at_cmd "AT+ERAT?"',
@@ -706,7 +782,6 @@ class ModemService:
                         'echo "__B_CEREG__"; /usr/sbin/mobile_cli send_at_cmd "AT+CEREG?"',
                         'echo "__B_C5G__"; /usr/sbin/mobile_cli send_at_cmd "AT+C5GREG?"',
                         'echo "__B_ECELL__"; /usr/sbin/mobile_cli send_at_cmd "AT+ECELL"',
-                        'echo "__B_EPBSEH__"; /usr/sbin/mobile_cli send_at_cmd "AT+EPBSEH?"',
                     ]
                 )
                 if include_ca:
@@ -716,28 +791,35 @@ class ModemService:
                             'echo "__B_EDMFMEAS__"; /usr/sbin/mobile_cli send_at_cmd "AT+EDMFAPP=6,10"',
                         ]
                     )
-            if include_extra_rf:
+            if eff_include_bands:
+                ran_mobile_cli = True
+                shell_parts.append('echo "__B_EPBSEH__"; /usr/sbin/mobile_cli send_at_cmd "AT+EPBSEH?"')
+
+            if eff_extra_scope in ("overview", "all"):
+                ran_mobile_cli = True
                 shell_parts.extend(
                     [
-                        'echo "__B_5GOPT__"; /usr/sbin/mobile_cli send_at_cmd "AT+E5GOPT?"',
-                        'echo "__B_CSQ__"; /usr/sbin/mobile_cli send_at_cmd "AT+CSQ"',
-                        'echo "__B_COPS__"; /usr/sbin/mobile_cli send_at_cmd "AT+COPS?"',
-                        'echo "__B_LRSRP__"; /usr/sbin/mobile_cli send_at_cmd \'AT+QNWCFG="lte_rsrp"\'',
-                        'echo "__B_LSINR__"; /usr/sbin/mobile_cli send_at_cmd \'AT+QNWCFG="lte_sinr"\'',
-                        'echo "__B_NRSRP__"; /usr/sbin/mobile_cli send_at_cmd \'AT+QNWCFG="nr5g_ssb_rsrp"\'',
-                        'echo "__B_NSINR__"; /usr/sbin/mobile_cli send_at_cmd \'AT+QNWCFG="nr5g_ssb_sinr"\'',
                         'echo "__B_LAMBR__"; /usr/sbin/mobile_cli send_at_cmd \'AT+QNWCFG="lte_ambr"\'',
                         'echo "__B_NAMBR__"; /usr/sbin/mobile_cli send_at_cmd \'AT+QNWCFG="nr5g_ambr"\'',
                         'echo "__B_LTPUT__"; /usr/sbin/mobile_cli send_at_cmd \'AT+QNWCFG="lte_throughput_info"\'',
                         'echo "__B_NTPUT__"; /usr/sbin/mobile_cli send_at_cmd \'AT+QNWCFG="nr5g_throughput_info"\'',
+                    ]
+                )
+            if eff_extra_scope in ("mimo", "all"):
+                ran_mobile_cli = True
+                shell_parts.extend(
+                    [
+                        'echo "__B_LRSRP__"; /usr/sbin/mobile_cli send_at_cmd \'AT+QNWCFG="lte_rsrp"\'',
+                        'echo "__B_NRSRP__"; /usr/sbin/mobile_cli send_at_cmd \'AT+QNWCFG="nr5g_ssb_rsrp"\'',
                         'echo "__B_ERRC__"; /usr/sbin/mobile_cli send_at_cmd \'AT+QNWCFG="errc_nr_meas"\'',
                         'echo "__B_MIMO4__"; /usr/sbin/mobile_cli send_at_cmd \'AT+EGMC=0,"rx_mimo_set"\'',
                         'echo "__B_MIMO5__"; /usr/sbin/mobile_cli send_at_cmd \'AT+ESBP=8,"SBP_NR_SA_RX_DOWNGRADE"\'',
                         'echo "__B_EFD__"; /usr/sbin/mobile_cli send_at_cmd "AT+EFD?"',
-                        'echo "__B_EPRATL__"; /usr/sbin/mobile_cli send_at_cmd "AT+EPRATL?"',
-                        'echo "__B_CSCON__"; /usr/sbin/mobile_cli send_at_cmd "AT+CSCON?"',
                     ]
                 )
+            if ran_mobile_cli:
+                # Limpa sockets Unix órfãos (/var/tmp/mp_clnt_<pid>{,_resp}) deixados pelo mobile_cli em RAM
+                shell_parts.append(MP_CLNT_CLEANUP_SH)
             shell_parts.append('echo "__B_END__"')
             # Telemetria é 100% somente leitura: retry=True é seguro
             raw = self.ssh.run_shell("\n".join(shell_parts), timeout=25.0, retry=True)
@@ -747,10 +829,11 @@ class ModemService:
                 val = m.group(1) if m else ""
                 return self.ssh.clean_at(val) if clean_at else val.strip()
 
-            wan_route_if = sec("WANIF", clean_at=False).splitlines()[0].strip() if sec("WANIF", clean_at=False) else ""
-            ip_raw = sec("IP", clean_at=False)
-            mdog_raw = sec("MDOG", clean_at=False)
-            therm_raw = sec("THERM", clean_at=False)
+            up_raw = sec("UP", clean_at=False)
+            wan_route_if = sec("WANIF", clean_at=False).splitlines()[0].strip() if include_sys_net and sec("WANIF", clean_at=False) else ""
+            ip_raw = sec("IP", clean_at=False) if include_sys_net else ""
+            mdog_raw = sec("MDOG", clean_at=False) if include_sys_net else ""
+            therm_raw = sec("THERM", clean_at=False) if include_thermals else ""
 
             if include_at:
                 self._last_at_ts = ts
@@ -767,7 +850,6 @@ class ModemService:
                 c5g_raw = sec("C5G")
                 lck_raw = sec("LCK")
                 ecell_raw = sec("ECELL")
-                epbseh_raw = sec("EPBSEH")
 
                 if cereg_raw:
                     self._cached_at["cereg_raw"] = cereg_raw
@@ -801,10 +883,6 @@ class ModemService:
                 if parsed_cells or "+ECELL:" in ecell_raw:
                     at_got_any = True
                     self._cached_at["cells"] = parsed_cells
-                parsed_bands = decode_epbseh_response(epbseh_raw)
-                if parsed_bands:
-                    at_got_any = True
-                    self._cached_at["bands"] = parsed_bands
                 if include_ca:
                     edmf_ca_raw = sec("EDMFCA")
                     edmf_meas_raw = sec("EDMFMEAS")
@@ -819,30 +897,30 @@ class ModemService:
                 if at_got_any:
                     self._at_updated_at = ts
 
-            if include_extra_rf:
+            if eff_include_bands:
+                self._last_bands_ts = ts
+                epbseh_raw = sec("EPBSEH")
+                parsed_bands = decode_epbseh_response(epbseh_raw)
+                if parsed_bands:
+                    self._cached_at["bands"] = parsed_bands
+
+            if eff_extra_scope in ("overview", "all"):
+                self._last_extra_overview_ts = ts
                 self._last_extra_ts = ts
-                e5g_raw = sec("5GOPT")
-                m_5g = re.search(r"\+E5GOPT:\s*(\d+)", e5g_raw)
-                if m_5g:
-                    self._cached_at["e5g_opt"] = int(m_5g.group(1))
-                self._cached_at["csq_raw"] = sec("CSQ")
-                self._cached_at["cops_raw"] = sec("COPS")
-                self._cached_extra_rf = {
-                    "lte_rsrp_chains": sec("LRSRP"),
-                    "lte_sinr_chains": sec("LSINR"),
-                    "nr_ssb_rsrp_chains": sec("NRSRP"),
-                    "nr_ssb_sinr_chains": sec("NSINR"),
-                    "lte_ambr": sec("LAMBR"),
-                    "nr_ambr": sec("NAMBR"),
-                    "lte_throughput": sec("LTPUT"),
-                    "nr_throughput": sec("NTPUT"),
-                    "errc_nr_meas": sec("ERRC"),
-                    "lte_mimo": sec("MIMO4"),
-                    "nr_mimo_downgrade": sec("MIMO5"),
-                    "fast_dormancy": sec("EFD"),
-                    "epratl": sec("EPRATL"),
-                    "rrc_state": sec("CSCON"),
-                }
+                self._cached_extra_rf["lte_ambr"] = sec("LAMBR")
+                self._cached_extra_rf["nr_ambr"] = sec("NAMBR")
+                self._cached_extra_rf["lte_throughput"] = sec("LTPUT")
+                self._cached_extra_rf["nr_throughput"] = sec("NTPUT")
+
+            if eff_extra_scope in ("mimo", "all"):
+                self._last_extra_mimo_ts = ts
+                self._last_extra_ts = ts
+                self._cached_extra_rf["lte_rsrp_chains"] = sec("LRSRP")
+                self._cached_extra_rf["nr_ssb_rsrp_chains"] = sec("NRSRP")
+                self._cached_extra_rf["errc_nr_meas"] = sec("ERRC")
+                self._cached_extra_rf["lte_mimo"] = sec("MIMO4")
+                self._cached_extra_rf["nr_mimo_downgrade"] = sec("MIMO5")
+                self._cached_extra_rf["fast_dormancy"] = sec("EFD")
 
             rat_active = self._cached_at["rat_active"]
             rat_pref = self._cached_at["rat_pref"]
@@ -905,27 +983,40 @@ class ModemService:
                     st_ch = (p_parts[1].strip() if len(p_parts) > 1 else "").upper()
                     mdog_state = "paused" if st_ch.startswith("T") else "running"
 
-            # Parse sensores térmicos sem colisão de nomes duplicados
-            thermals: Dict[str, Optional[float]] = {}
-            for ln in therm_raw.splitlines():
-                parts = ln.split(":")
-                if len(parts) >= 3:
-                    zname = parts[0].strip()
-                    ztype = parts[1].strip() or zname
-                    tval = parts[2].strip()
-                    if tval.lstrip("-").isdigit():
-                        c_val = round(int(tval) / 1000.0, 1)
-                        key = ztype if ztype not in thermals else f"{ztype}_{zname}"
-                        thermals[key] = None if c_val < -50 else c_val
+            # Parse sensores térmicos sem colisão de nomes duplicados (reaproveita cache se não coletado neste tick)
+            thermals: Dict[str, Optional[float]] = dict(self._cached_thermals) if not include_thermals else {}
+            if include_thermals:
+                for ln in therm_raw.splitlines():
+                    parts = ln.split(":")
+                    if len(parts) >= 3:
+                        zname = parts[0].strip()
+                        ztype = parts[1].strip() or zname
+                        tval = parts[2].strip()
+                        if tval.lstrip("-").isdigit():
+                            c_val = round(int(tval) / 1000.0, 1)
+                            key = ztype if ztype not in thermals else f"{ztype}_{zname}"
+                            thermals[key] = None if c_val < -50 else c_val
+                # Preserva última leitura Wi-Fi quando include_wifi=False neste tick
+                if not include_wifi:
+                    for wk in ("wifi_2g", "wifi_5g"):
+                        if wk in self._cached_thermals:
+                            thermals[wk] = self._cached_thermals[wk]
 
             # Parse CPU %, RAM %, uptime e Mbps WAN somando todas interfaces ccmni*
-            sys_raw = sec("SYS", clean_at=False)
+            sys_raw = sec("SYS", clean_at=False) if include_sys_net else ""
             cpu_pct: Optional[float] = None
             cpu_mhz: Optional[int] = None
             cpu_gov: str = ""
             ct_count: Optional[int] = None
             ct_max: Optional[int] = None
             uptime_sec: Optional[int] = None
+            if up_raw:
+                toks_u = up_raw.split()
+                if toks_u:
+                    try:
+                        uptime_sec = int(float(toks_u[0]))
+                    except ValueError:
+                        pass
             mem_total_kb = mem_avail_kb = mem_free_kb = mem_buf_kb = mem_cache_kb = 0
             rx_bytes = tx_bytes = 0
             for ln in sys_raw.splitlines():
@@ -1010,14 +1101,14 @@ class ModemService:
                 self._prev_net = None
 
             # Parse portas físicas
-            ports_raw = sec("PORTS", clean_at=False)
+            ports_raw = sec("PORTS", clean_at=False) if include_sys_net else ""
             ports: Dict[str, Dict[str, Any]] = {}
             for ln in ports_raw.splitlines():
                 p = ln.split(":")
                 if len(p) >= 3:
                     ports[p[0].strip()] = {"state": p[1].strip(), "up": p[2].strip() == "1" or p[1].strip() == "up"}
 
-            # Parse resumo Wi-Fi
+            # Parse resumo Wi-Fi (sob demanda + cache entre ciclos; ZERO iwpriv em rádios desligados)
             def _wquick(raw_w: str) -> Dict[str, Any]:
                 d: Dict[str, Any] = {"temp_c": None, "util_pct": None, "util_raw": None, "tx_per": None, "rx_per": None}
                 for ln in raw_w.splitlines():
@@ -1042,18 +1133,44 @@ class ModemService:
                             d["rx_per"] = float(m.group(1))
                 return d
 
-            w2 = _wquick(sec("WSTAT0", clean_at=False))
-            w5 = _wquick(sec("WSTAT1", clean_at=False))
-            if w2["temp_c"] is not None:
-                thermals["wifi_2g"] = float(w2["temp_c"])
-            if w5["temp_c"] is not None:
-                thermals["wifi_5g"] = float(w5["temp_c"])
+            if include_wifi:
+                self._last_wifi_ts = ts
+                w2 = _wquick(sec("WSTAT0", clean_at=False))
+                w5 = _wquick(sec("WSTAT1", clean_at=False))
+                self._cached_wifi_live = {"ra0": w2, "rai0": w5}
+                if w2["temp_c"] is not None:
+                    thermals["wifi_2g"] = float(w2["temp_c"])
+                else:
+                    thermals.pop("wifi_2g", None)
+                if w5["temp_c"] is not None:
+                    thermals["wifi_5g"] = float(w5["temp_c"])
+                else:
+                    thermals.pop("wifi_5g", None)
+                ssh_wifi_radios = [
+                    _parse_wifi_dat_radio("ra0", sec("WDAT0", clean_at=False), sec("IWCFG0", clean_at=False), ports.get("ra0")),
+                    _parse_wifi_dat_radio("rai0", sec("WDAT1", clean_at=False), sec("IWCFG1", clean_at=False), ports.get("rai0")),
+                ]
+                self._cached_wifi_radios = ssh_wifi_radios
+            else:
+                w2 = dict(self._cached_wifi_live.get("ra0") or {})
+                w5 = dict(self._cached_wifi_live.get("rai0") or {})
+                ssh_wifi_radios = [dict(r) for r in self._cached_wifi_radios]
+                # Atualiza operstate up/down no cache caso ports tenha sido coletado
+                if ports and ssh_wifi_radios:
+                    for rad in ssh_wifi_radios:
+                        p_info = ports.get(rad.get("name", ""))
+                        if p_info is not None:
+                            is_up = bool(p_info.get("up"))
+                            rad["enable"] = "1" if is_up else "0"
+                            rad["status"] = "Up" if is_up else "Down"
+                            if not is_up:
+                                if rad["name"] == "ra0":
+                                    thermals.pop("wifi_2g", None)
+                                elif rad["name"] == "rai0":
+                                    thermals.pop("wifi_5g", None)
 
-            # Resumo Wi-Fi 100% SSH (substitui polling HTTP de DEV2_WIFI_RADIO / DEV2_ADT_WIFI_COMMON)
-            ssh_wifi_radios = [
-                _parse_wifi_dat_radio("ra0", sec("WDAT0", clean_at=False), sec("IWCFG0", clean_at=False), ports.get("ra0")),
-                _parse_wifi_dat_radio("rai0", sec("WDAT1", clean_at=False), sec("IWCFG1", clean_at=False), ports.get("rai0")),
-            ]
+            if include_thermals or include_wifi:
+                self._cached_thermals = dict(thermals)
 
             if not self._cached_device_ssh:
                 dev_raw = sec("DEVINFO", clean_at=False)
@@ -1070,97 +1187,102 @@ class ModemService:
             fan_tpled_raw = sec("FAN", clean_at=False)
             fan_rpm_raw = sec("FANRPM", clean_at=False)
 
-            # Parse indicadores nativos de thermal throttling
-            cdev_meta = {
-                "thermal-cpufreq-0": ("CPU Freq", "soc_max >= 95°C"),
-                "thermal-devfreq-0": ("DRAM / Bus", "soc_max >= 95°C"),
-                "tx-pwr-pa1": ("TX Power PA 4G", "ltepa_ntc >= 97°C"),
-                "tx-pwr-pa2": ("TX Power PA 5G", "nrpa_ntc >= 97°C"),
-                "mutt-pa1": ("Modem MUTT 5G", "md_5g >= 110°C"),
-                "mutt-pa2": ("Modem MUTT 4G", "md_4g >= 117°C"),
-                "mutt-pa1-no-ims": ("PA1 Corte Dados", "emergencia"),
-                "mutt-pa2-no-ims": ("PA2 Corte Dados", "emergencia"),
-                "scg-off-pa2": ("5G SCG Off", "EN-DC termico"),
-            }
-            throt_raw = sec("THROT", clean_at=False)
-            cdevs: List[Dict[str, Any]] = []
-            cpu_hw_max_khz: Optional[int] = None
-            cpu_cur_max_khz: Optional[int] = None
-            for ln in throt_raw.splitlines():
-                ln = ln.strip()
-                if ln.startswith("CPU_MAX_HW:"):
-                    v = ln.split(":", 1)[1].strip()
-                    if v.isdigit():
-                        cpu_hw_max_khz = int(v)
-                elif ln.startswith("CPU_MAX_CUR:"):
-                    v = ln.split(":", 1)[1].strip()
-                    if v.isdigit():
-                        cpu_cur_max_khz = int(v)
-                elif ln.startswith("cooling_device"):
-                    parts = ln.split(":")
-                    if len(parts) >= 4:
-                        cid, ctype = parts[0].strip(), parts[1].strip()
-                        cur_tok = parts[2].strip()
-                        max_tok = parts[3].strip()
-                        cur_s: Optional[int] = int(cur_tok) if cur_tok.isdigit() else None
-                        max_s: Optional[int] = int(max_tok) if max_tok.isdigit() else None
-                        lbl, trip = cdev_meta.get(ctype, (ctype, ""))
-                        pct = (
-                            round(100.0 * cur_s / max_s, 1)
-                            if (cur_s is not None and max_s is not None and max_s > 0)
-                            else None
-                        )
-                        cdevs.append(
-                            {
-                                "id": cid,
-                                "type": ctype,
-                                "label": lbl,
-                                "trip": trip,
-                                "cur_state": cur_s,
-                                "max_state": max_s,
-                                "pct": pct,
-                                "active": bool(cur_s is not None and cur_s > 0),
-                            }
-                        )
-            cpu_hw_max_mhz = round(cpu_hw_max_khz / 1000) if cpu_hw_max_khz else None
-            cpu_scaling_max_mhz = round(cpu_cur_max_khz / 1000) if cpu_cur_max_khz else None
-            cpu_capped = bool(cpu_hw_max_khz and cpu_cur_max_khz and cpu_cur_max_khz < cpu_hw_max_khz)
-            active_devs = [f"{d['label']} ({d['cur_state']}/{d['max_state']})" for d in cdevs if d["active"]]
-            if cpu_capped and not any(d["type"] == "thermal-cpufreq-0" and d["active"] for d in cdevs):
-                active_devs.append(f"CPU Cap ({cpu_scaling_max_mhz}/{cpu_hw_max_mhz} MHz)")
+            # Parse indicadores nativos de thermal throttling (sob demanda + cache entre ciclos)
+            if include_throttling:
+                self._last_throt_ts = ts
+                cdev_meta = {
+                    "thermal-cpufreq-0": ("CPU Freq", "soc_max >= 95°C"),
+                    "thermal-devfreq-0": ("DRAM / Bus", "soc_max >= 95°C"),
+                    "tx-pwr-pa1": ("TX Power PA 4G", "ltepa_ntc >= 97°C"),
+                    "tx-pwr-pa2": ("TX Power PA 5G", "nrpa_ntc >= 97°C"),
+                    "mutt-pa1": ("Modem MUTT 5G", "md_5g >= 110°C"),
+                    "mutt-pa2": ("Modem MUTT 4G", "md_4g >= 117°C"),
+                    "mutt-pa1-no-ims": ("PA1 Corte Dados", "emergencia"),
+                    "mutt-pa2-no-ims": ("PA2 Corte Dados", "emergencia"),
+                    "scg-off-pa2": ("5G SCG Off", "EN-DC termico"),
+                }
+                throt_raw = sec("THROT", clean_at=False)
+                cdevs: List[Dict[str, Any]] = []
+                cpu_hw_max_khz: Optional[int] = None
+                cpu_cur_max_khz: Optional[int] = None
+                for ln in throt_raw.splitlines():
+                    ln = ln.strip()
+                    if ln.startswith("CPU_MAX_HW:"):
+                        v = ln.split(":", 1)[1].strip()
+                        if v.isdigit():
+                            cpu_hw_max_khz = int(v)
+                    elif ln.startswith("CPU_MAX_CUR:"):
+                        v = ln.split(":", 1)[1].strip()
+                        if v.isdigit():
+                            cpu_cur_max_khz = int(v)
+                    elif ln.startswith("cooling_device"):
+                        parts = ln.split(":")
+                        if len(parts) >= 4:
+                            cid, ctype = parts[0].strip(), parts[1].strip()
+                            cur_tok = parts[2].strip()
+                            max_tok = parts[3].strip()
+                            cur_s: Optional[int] = int(cur_tok) if cur_tok.isdigit() else None
+                            max_s: Optional[int] = int(max_tok) if max_tok.isdigit() else None
+                            lbl, trip = cdev_meta.get(ctype, (ctype, ""))
+                            pct = (
+                                round(100.0 * cur_s / max_s, 1)
+                                if (cur_s is not None and max_s is not None and max_s > 0)
+                                else None
+                            )
+                            cdevs.append(
+                                {
+                                    "id": cid,
+                                    "type": ctype,
+                                    "label": lbl,
+                                    "trip": trip,
+                                    "cur_state": cur_s,
+                                    "max_state": max_s,
+                                    "pct": pct,
+                                    "active": bool(cur_s is not None and cur_s > 0),
+                                }
+                            )
+                cpu_hw_max_mhz = round(cpu_hw_max_khz / 1000) if cpu_hw_max_khz else None
+                cpu_scaling_max_mhz = round(cpu_cur_max_khz / 1000) if cpu_cur_max_khz else None
+                cpu_capped = bool(cpu_hw_max_khz and cpu_cur_max_khz and cpu_cur_max_khz < cpu_hw_max_khz)
+                active_devs = [f"{d['label']} ({d['cur_state']}/{d['max_state']})" for d in cdevs if d["active"]]
+                if cpu_capped and not any(d["type"] == "thermal-cpufreq-0" and d["active"] for d in cdevs):
+                    active_devs.append(f"CPU Cap ({cpu_scaling_max_mhz}/{cpu_hw_max_mhz} MHz)")
 
-            trm_warnings: List[str] = []
-            for sensor_key, label_txt, limit_c in (
-                ("soc_dram_ntc", "soc_dram", 75.0),
-                ("ltepa_ntc", "ltepa", 77.0),
-                ("nrpa_ntc", "nrpa", 77.0),
-                ("soc_max", "soc_max", 85.0),
-            ):
-                s_val = thermals.get(sensor_key)
-                if s_val is not None and s_val >= limit_c:
-                    trm_warnings.append(f"{label_txt} {s_val}°C >= {int(limit_c)}°C")
+                trm_warnings: List[str] = []
+                for sensor_key, label_txt, limit_c in (
+                    ("soc_dram_ntc", "soc_dram", 75.0),
+                    ("ltepa_ntc", "ltepa", 77.0),
+                    ("nrpa_ntc", "nrpa", 77.0),
+                    ("soc_max", "soc_max", 85.0),
+                ):
+                    s_val = thermals.get(sensor_key)
+                    if s_val is not None and s_val >= limit_c:
+                        trm_warnings.append(f"{label_txt} {s_val}°C >= {int(limit_c)}°C")
 
-            if not cdevs and not active_devs and not trm_warnings:
-                throt_state = "unknown"
-            elif active_devs:
-                throt_state = "throttling"
-            elif trm_warnings:
-                throt_state = "warning"
+                if not cdevs and not active_devs and not trm_warnings:
+                    throt_state = "unknown"
+                elif active_devs:
+                    throt_state = "throttling"
+                elif trm_warnings:
+                    throt_state = "warning"
+                else:
+                    throt_state = "normal"
+
+                throttling = {
+                    "state": throt_state,
+                    "active": bool(active_devs),
+                    "active_count": sum(1 for d in cdevs if d["active"]),
+                    "total_devices": len(cdevs),
+                    "active_labels": active_devs,
+                    "trm_warnings": trm_warnings,
+                    "cpu_hw_max_mhz": cpu_hw_max_mhz,
+                    "cpu_scaling_max_mhz": cpu_scaling_max_mhz,
+                    "cpu_capped": cpu_capped,
+                    "devices": cdevs,
+                }
+                self._cached_throttling = throttling
             else:
-                throt_state = "normal"
-
-            throttling = {
-                "state": throt_state,
-                "active": bool(active_devs),
-                "active_count": sum(1 for d in cdevs if d["active"]),
-                "total_devices": len(cdevs),
-                "active_labels": active_devs,
-                "trm_warnings": trm_warnings,
-                "cpu_hw_max_mhz": cpu_hw_max_mhz,
-                "cpu_scaling_max_mhz": cpu_scaling_max_mhz,
-                "cpu_capped": cpu_capped,
-                "devices": cdevs,
-            }
+                throttling = dict(self._cached_throttling)
 
             extra_rf = dict(self._cached_extra_rf)
             if ca_info.get("summary"):
@@ -1432,6 +1554,7 @@ class ModemService:
             sleeps[len(cmds) - 2] = 1.5
         cmds.append("AT+EMMCHLCK?")
         outs = self.ssh.at_batch(cmds, sleep_after=sleeps)
+        self._last_at_ts = 0.0
         return {"cmd": cmd, "resp": outs[cmd_idx] if cmd_idx < len(outs) else "", "verify": outs[-1] if outs else ""}
 
     def lock_bands(
@@ -1456,7 +1579,12 @@ class ModemService:
             sleeps[1] = 1.5
         cmds.append("AT+EPBSEH?")
         outs = self.ssh.at_batch(cmds, sleep_after=sleeps)
-        return {"cmd": set_cmd, "resp": outs[0], "bands": decode_epbseh_response(outs[-1])}
+        parsed = decode_epbseh_response(outs[-1])
+        if parsed:
+            self._cached_at["bands"] = parsed
+            self._last_bands_ts = time.time()
+        self._last_at_ts = 0.0
+        return {"cmd": set_cmd, "resp": outs[0], "bands": parsed}
 
     def unlock_all(self, target_rat: Optional[str] = None, restore_bands: bool = True, cycle: bool = True) -> Dict[str, Any]:
         if target_rat and target_rat.lower() not in RAT_CODES:
@@ -1480,6 +1608,8 @@ class ModemService:
                 web_res["5g"] = self.api.set_5g_cell_lock(False)
         except Exception as exc:
             web_res["error"] = str(exc)
+        self._last_at_ts = 0.0
+        self._last_bands_ts = 0.0
         return {"at_outputs": outs, "web": web_res}
 
     def set_rat(self, mode: str, persist_web: bool = False, cycle: bool = True) -> Dict[str, Any]:
@@ -1505,6 +1635,7 @@ class ModemService:
             }
             if key in m:
                 web_out = self.api.set_network_mode(m[key])
+        self._last_at_ts = 0.0
         return {"at": outs, "web": web_out}
 
     def set_5g_opt(self, opt: str) -> str:
@@ -1530,10 +1661,14 @@ class ModemService:
         if t_clean == "4g":
             cmd = 'AT+EGMC=1,"rx_mimo_set",1,1,1,1,1,1' if m_clean == "4x4" else 'AT+EGMC=1,"rx_mimo_set",1,0,0,1,1,1'
             r = self.ssh.at_batch([cmd, 'AT+EGMC=0,"rx_mimo_set"'])
+            self._cached_extra_rf["lte_mimo"] = r[1]
+            self._last_extra_mimo_ts = time.time()
             return {"cmd": cmd, "resp": r[0], "verify": r[1]}
         val = 0 if m_clean == "4x4" else 3
         cmd = f'AT+ESBP=6,"SBP_NR_SA_RX_DOWNGRADE",{val}'
         r = self.ssh.at_batch([cmd, 'AT+ESBP=8,"SBP_NR_SA_RX_DOWNGRADE"'])
+        self._cached_extra_rf["nr_mimo_downgrade"] = r[1]
+        self._last_extra_mimo_ts = time.time()
         return {"cmd": cmd, "resp": r[0], "verify": r[1]}
 
     def set_fast_dormancy(self, param: str) -> Dict[str, str]:
@@ -1541,6 +1676,8 @@ class ModemService:
         if not re.fullmatch(r"\d+(?:,\d+){0,2}", clean):
             raise ValueError(f"Parâmetro AT+EFD inválido: '{param}' (ex.: '2,1' ou '0,0').")
         r = self.ssh.at_batch([f"AT+EFD={clean}", "AT+EFD?"])
+        self._cached_extra_rf["fast_dormancy"] = r[1]
+        self._last_extra_mimo_ts = time.time()
         return {"resp": r[0], "verify": r[1]}
 
     def set_esbp(self, action: str, name: str, value: Optional[str] = None) -> str:

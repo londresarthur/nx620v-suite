@@ -258,7 +258,10 @@ class FanService:
                 except Exception as exc:
                     logger.debug("Erro ao retomar thermal_engine pós-reboot: %s", exc)
 
-            self.ensure_tachometer()
+            # Só carrega fan_speed.ko / ajusta pull-up GPIO 11 quando o usuário ativa controle manual ou curva
+            # (em modo factory, evita carregar módulo fora do boot padrão da TP-Link sem necessidade).
+            if self.config["mode"] in ("manual", "curve"):
+                self.ensure_tachometer()
             if tpled_raw:
                 parsed_gear = self.parse_gear_from_tpled(tpled_raw)
                 if parsed_gear is not None:

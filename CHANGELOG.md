@@ -4,6 +4,29 @@ Registro de todas as alterações relevantes do projeto **nx620v-suite**, organi
 
 ---
 
+## 2026-12-26 — Telemetria estritamente sob demanda e eliminação de acúmulo de lixo em RAM no NX620v (operação 24/7)
+
+### Corrigido — Acúmulo de memória/inodes/dmesg no roteador (`ssh_session.py`, `modem_service.py`, `cli/modem_at.py`, `wifi_service.py`, `fan_service.py`)
+- **Limpeza segura de sockets órfãos `/var/tmp/mp_clnt_<pid>{,_resp}`:** cada invocação de `/usr/sbin/mobile_cli send_at_cmd` cria 2 sockets Unix em `/var/tmp` (tmpfs em RAM) e nunca os remove ao encerrar (em uso contínuo acumulava milhares de arquivos — ex.: `3.014` em unidade real). Adicionado `MP_CLNT_CLEANUP_SH` em `ssh_session.py`, `modem_service.py` e `cli/modem_at.py`: remove apenas sockets cujo PID numérico não existe mais em `/proc/<pid>`, em lotes, preservando integralmente os daemons vivos (`thermal_engine`, `mobiledog`, `mobile`). Executado no `_spawn()` do SSH (limpa backlog pré-existente) e ao fim de ciclos que chamam `mobile_cli`.
+- **Cooldown de 60 s em `ensure_ssh_enabled(..., force_restart=True)`** (`ssh_session.py`): evita escritas repetidas na flash (`DEV2_SSH_CFG`) durante quedas transitórias de enlace.
+- **Tachometer `fan_speed.ko` sob demanda** (`fan_service.py`): `ensure_tachometer()` não carrega mais `insmod /lib/modules/fan_speed.ko` nem escreve em `/proc/mtk_gpio/mt_gpio` automaticamente quando o cooler está em modo `factory`.
+- **Guard 160 MHz passivo** (`wifi_service.py`): intervalo periódico elevado de `25 s` → `120 s` (reaplicação em reboot continua imediata) com checagem 100% passiva em `/sys` + `.dat` + flags `/tmp` quando já verificado ativo no canal alvo — eliminando spam periódico de `iwpriv rai0 show devinfo` no `dmesg`.
+
+### Otimizado — Coleta estritamente sob demanda por aba/estado (`app.py`, `modem_service.py`, `AppContext.tsx`, `web/static/`)
+- **Presença e aba ativa via WebSocket (`client_state`):** o frontend (`AppContext.tsx`) reporta aba ativa e visibilidade (`document.visibilityState`) em `ws.onopen`, troca de aba e `visibilitychange`, acordando o loop imediatamente (`wake_event`) para resposta instantânea ao alternar abas ou retornar à janela.
+- **3 modos de operação no `_telemetry_loop()` (`app.py`):**
+  - **Ocioso** (sem aba visível, sem gravação, sem Starlink, cooler em `factory`): executa apenas `read_uptime_only()` (0 forks externos, ~2 ms) a cada 15 s se houver guard pós-boot ativo, ou repouso total (**zero** comandos SSH) sem guards.
+  - **Segundo plano (cooler `manual`/`curve`):** coleta apenas sensores térmicos, fan e uptime a cada 5 s (temperatura Wi-Fi a cada 15 s), preservando o último snapshot completo de UI sem sobrescrever campos de rede/sistema.
+  - **Ativo (por aba visível):**
+    - Removidos **7 comandos AT nunca renderizados** na UI (`AT+E5GOPT?`, `AT+CSQ`, `AT+COPS?`, `AT+QNWCFG="lte_sinr"`, `AT+QNWCFG="nr5g_ssb_sinr"`, `AT+EPRATL?`, `AT+CSCON?`).
+    - `extra_rf` dividido por escopo: **`overview`** (4 comandos: AMBR + throughput LTE/NR a cada 60 s só na aba `live`) e **`mimo`** (6 comandos: cadeias RSRP, ERRC NR, MIMO 4G/5G, Fast Dormancy a cada 30 s só na aba `mimo`).
+    - `AT+EPBSEH?` (bandas) consultado apenas na aba `radio` (cache 60 s + invalidação imediata ao gravar bandas/locks/RAT).
+    - `AT+EDMFAPP` (CA) apenas em `live` ou gravação ativa; `iwpriv stat`/`iwconfig` apenas em `live`/`wifi`/cooler ativo (10 s) e **pulados automaticamente em rádios desligados (`ra0`/`rai0` Down)**; throttling a cada 10 s com cache contínuo para a barra superior; estimativa Anatel com cache por `(lat, lon, operadora, RAT, banda)` apenas em `live`/`anatel`.
+    - **`ubus listen` sob demanda:** só inicia quando `starlink_svc.active` ou cliente visível na aba `eng` (encerra após 15 s de carência quando não utilizado).
+- **Redução de forks no shell do roteador (`modem_service.py`):** leitura de `/proc/uptime`, `/proc/stat`, `/sys/class/thermal/*`, `/sys/class/net/*` e `cpufreq` convertida para builtins do BusyBox `ash` (`read -r`, `${var##*/}`), pulando interfaces `ccmni*` sem `IFF_UP` (`flags & 1`), mantendo `cat` para `/proc/sys/net/netfilter/nf_conntrack_*` e `/proc/fan-speed/*` (compatibilidade com `proc_dointvec`).
+
+---
+
 ## 2026-12-26 — Correção de escala `Channel Utilization` (0–255 → 0–100%) e recuperação automática da UI sem F5
 
 ### Corrigido (`web/backend/wifi_service.py`, `modem_service.py`, `ssh_session.py`, `web/frontend/`)
