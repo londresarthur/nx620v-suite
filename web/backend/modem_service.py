@@ -509,6 +509,22 @@ def parse_edmfapp_ca(raw_ca: str, raw_meas: str = "") -> Dict[str, Any]:
     }
 
 
+def _is_net_port_up(operstate: str, carrier: str, flags_str: str = "") -> bool:
+    """Retorna True somente quando a interface está administrativamente UP (IFF_UP) e com enlace ativo."""
+    st = (operstate or "").strip().lower()
+    car = (carrier or "").strip()
+    fl = (flags_str or "").strip()
+    if fl:
+        try:
+            if not (int(fl, 0) & 1):
+                return False
+        except ValueError:
+            pass
+    if st == "down":
+        return False
+    return st == "up" or car == "1"
+
+
 def _parse_wifi_dat_radio(
     iface: str,
     dat_raw: str,
@@ -530,8 +546,8 @@ def _parse_wifi_dat_radio(
     elif chan == "0":
         chan = "Auto"
 
-    ht_bw = kv.get("HT_BW", "")
-    vht_bw = kv.get("VHT_BW", "")
+    ht_bw = kv.get("HT_BW", "").split(";", 1)[0].strip()
+    vht_bw = kv.get("VHT_BW", "").split(";", 1)[0].strip()
     if iface == "rai0":
         if vht_bw == "2":
             bw = "160MHz"
@@ -742,7 +758,7 @@ class ModemService:
                         'echo "__B_IP__"; for _c in /sys/class/net/ccmni*; do [ -d "$_c" ] || continue; _fl=""; read -r _fl < "$_c/flags" 2>/dev/null; [ $(( ${_fl:-0} & 1 )) -eq 0 ] && continue; _n="${_c##*/}"; _out=$(/sbin/ifconfig "$_n" 2>/dev/null | grep -E "inet |inet6 "); [ -n "$_out" ] && echo "IF=$_n" && echo "$_out"; done',
                         'echo "__B_MDOG__"; _p=$(pidof mobiledog 2>/dev/null | awk \'{print $1}\'); if [ -n "$_p" ]; then _st=$(awk \'{print $3}\' /proc/$_p/stat 2>/dev/null || echo "?"); echo "$_p:$_st"; fi',
                         'echo "__B_SYS__"; _cpu=""; read -r _cpu < /proc/stat 2>/dev/null; echo "$_cpu"; grep -E "^(MemTotal|MemFree|MemAvailable|Buffers|Cached):" /proc/meminfo; grep -E "ccmni[0-9]+:" /proc/net/dev 2>/dev/null || true; _ck=""; _cg=""; read -r _ck < /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null; read -r _cg < /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null; echo "CPU_KHZ:$_ck"; echo "CPU_GOV:$_cg"; echo "CT_CNT:$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null)"; echo "CT_MAX:$(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null)"',
-                        'echo "__B_PORTS__"; for _p in eth0 eth1 ra0 rai0 ccmni2 ccmni3; do _o=""; _c=""; read -r _o < "/sys/class/net/$_p/operstate" 2>/dev/null; read -r _c < "/sys/class/net/$_p/carrier" 2>/dev/null; echo "$_p:$_o:$_c"; done',
+                        'echo "__B_PORTS__"; for _p in eth0 eth1 ra0 rai0 ccmni2 ccmni3; do _o=""; _c=""; _f=""; read -r _o < "/sys/class/net/$_p/operstate" 2>/dev/null; read -r _c < "/sys/class/net/$_p/carrier" 2>/dev/null; read -r _f < "/sys/class/net/$_p/flags" 2>/dev/null; echo "$_p:$_o:$_c:$_f"; done',
                     ]
                 )
             if include_thermals:
@@ -758,12 +774,13 @@ class ModemService:
                 # (se o Wi-Fi estiver desligado, ZERO ioctls/consultas à MCU N9!)
                 shell_parts.extend(
                     [
-                        'echo "__B_WSTAT0__"; _o0=""; _c0=""; read -r _o0 < /sys/class/net/ra0/operstate 2>/dev/null; read -r _c0 < /sys/class/net/ra0/carrier 2>/dev/null; if [ "$_o0" = "up" ] || [ "$_c0" = "1" ]; then /usr/sbin/iwpriv ra0 stat 2>/dev/null | grep -E "CurrentTemperature|Channel Utilization|PER=" || true; fi',
-                        'echo "__B_WSTAT1__"; _o1=""; _c1=""; read -r _o1 < /sys/class/net/rai0/operstate 2>/dev/null; read -r _c1 < /sys/class/net/rai0/carrier 2>/dev/null; if [ "$_o1" = "up" ] || [ "$_c1" = "1" ]; then /usr/sbin/iwpriv rai0 stat 2>/dev/null | grep -E "CurrentTemperature|Channel Utilization|PER=" || true; fi',
+                        'echo "__B_WPORTS__"; _o0=""; _c0=""; _f0=""; read -r _o0 < /sys/class/net/ra0/operstate 2>/dev/null; read -r _c0 < /sys/class/net/ra0/carrier 2>/dev/null; read -r _f0 < /sys/class/net/ra0/flags 2>/dev/null; _o1=""; _c1=""; _f1=""; read -r _o1 < /sys/class/net/rai0/operstate 2>/dev/null; read -r _c1 < /sys/class/net/rai0/carrier 2>/dev/null; read -r _f1 < /sys/class/net/rai0/flags 2>/dev/null; echo "ra0:$_o0:$_c0:$_f0"; echo "rai0:$_o1:$_c1:$_f1"',
+                        'echo "__B_WSTAT0__"; if [ $(( ${_f0:-0} & 1 )) -eq 1 ] && [ "$_o0" != "down" ] && { [ "$_o0" = "up" ] || [ "$_c0" = "1" ]; }; then /usr/sbin/iwpriv ra0 stat 2>/dev/null | grep -E "CurrentTemperature|Channel Utilization|PER=" || true; fi',
+                        'echo "__B_WSTAT1__"; if [ $(( ${_f1:-0} & 1 )) -eq 1 ] && [ "$_o1" != "down" ] && { [ "$_o1" = "up" ] || [ "$_c1" = "1" ]; }; then /usr/sbin/iwpriv rai0 stat 2>/dev/null | grep -E "CurrentTemperature|Channel Utilization|PER=" || true; fi',
                         'echo "__B_WDAT0__"; grep -E "^(Channel|HT_BW|VHT_BW|TxPower|SSID1)=" /var/Wireless/RT2860AP/mt7915.dbdc.b0.dat 2>/dev/null || true',
                         'echo "__B_WDAT1__"; grep -E "^(Channel|HT_BW|VHT_BW|TxPower|SSID1)=" /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat 2>/dev/null || true',
-                        'echo "__B_IWCFG0__"; if [ "$_o0" = "up" ] || [ "$_c0" = "1" ]; then /usr/sbin/iwconfig ra0 2>/dev/null | grep -E "ESSID:|Channel=" || true; fi',
-                        'echo "__B_IWCFG1__"; if [ "$_o1" = "up" ] || [ "$_c1" = "1" ]; then /usr/sbin/iwconfig rai0 2>/dev/null | grep -E "ESSID:|Channel=" || true; fi',
+                        'echo "__B_IWCFG0__"; if [ $(( ${_f0:-0} & 1 )) -eq 1 ] && [ "$_o0" != "down" ] && { [ "$_o0" = "up" ] || [ "$_c0" = "1" ]; }; then /usr/sbin/iwconfig ra0 2>/dev/null | grep -E "ESSID:|Channel=" || true; fi',
+                        'echo "__B_IWCFG1__"; if [ $(( ${_f1:-0} & 1 )) -eq 1 ] && [ "$_o1" != "down" ] && { [ "$_o1" = "up" ] || [ "$_c1" = "1" ]; }; then /usr/sbin/iwconfig rai0 2>/dev/null | grep -E "ESSID:|Channel=" || true; fi',
                     ]
                 )
             if not self._cached_device_ssh:
@@ -1106,7 +1123,23 @@ class ModemService:
             for ln in ports_raw.splitlines():
                 p = ln.split(":")
                 if len(p) >= 3:
-                    ports[p[0].strip()] = {"state": p[1].strip(), "up": p[2].strip() == "1" or p[1].strip() == "up"}
+                    st_p = p[1].strip()
+                    car_p = p[2].strip()
+                    fl_p = p[3].strip() if len(p) >= 4 else ""
+                    ports[p[0].strip()] = {"state": st_p, "up": _is_net_port_up(st_p, car_p, fl_p)}
+
+            wports: Dict[str, Dict[str, Any]] = {}
+            if include_wifi:
+                for ln in sec("WPORTS", clean_at=False).splitlines():
+                    p = ln.split(":")
+                    if len(p) >= 3:
+                        st_p = p[1].strip()
+                        car_p = p[2].strip()
+                        fl_p = p[3].strip() if len(p) >= 4 else ""
+                        info_p = {"state": st_p, "up": _is_net_port_up(st_p, car_p, fl_p)}
+                        wports[p[0].strip()] = info_p
+                        if p[0].strip() not in ports:
+                            ports[p[0].strip()] = info_p
 
             # Parse resumo Wi-Fi (sob demanda + cache entre ciclos; ZERO iwpriv em rádios desligados)
             def _wquick(raw_w: str) -> Dict[str, Any]:
@@ -1147,8 +1180,8 @@ class ModemService:
                 else:
                     thermals.pop("wifi_5g", None)
                 ssh_wifi_radios = [
-                    _parse_wifi_dat_radio("ra0", sec("WDAT0", clean_at=False), sec("IWCFG0", clean_at=False), ports.get("ra0")),
-                    _parse_wifi_dat_radio("rai0", sec("WDAT1", clean_at=False), sec("IWCFG1", clean_at=False), ports.get("rai0")),
+                    _parse_wifi_dat_radio("ra0", sec("WDAT0", clean_at=False), sec("IWCFG0", clean_at=False), wports.get("ra0") or ports.get("ra0")),
+                    _parse_wifi_dat_radio("rai0", sec("WDAT1", clean_at=False), sec("IWCFG1", clean_at=False), wports.get("rai0") or ports.get("rai0")),
                 ]
                 self._cached_wifi_radios = ssh_wifi_radios
             else:
@@ -1165,8 +1198,10 @@ class ModemService:
                             rad["status"] = "Up" if is_up else "Down"
                             if not is_up:
                                 if rad["name"] == "ra0":
+                                    w2 = {"temp_c": None, "util_pct": None, "util_raw": None, "tx_per": None, "rx_per": None}
                                     thermals.pop("wifi_2g", None)
                                 elif rad["name"] == "rai0":
+                                    w5 = {"temp_c": None, "util_pct": None, "util_raw": None, "tx_per": None, "rx_per": None}
                                     thermals.pop("wifi_5g", None)
 
             if include_thermals or include_wifi:

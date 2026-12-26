@@ -173,11 +173,15 @@ def _tplink_rsa_nopad_512(text: str, nn_hex: str, ee_hex: str) -> str:
 
 
 def _sync_radios_from_adt(radios: List[Dict[str, Any]], adt_list: List[Dict[str, Any]]) -> None:
-    adt_by_band = {a.get("band"): a for a in adt_list}
+    adt_by_band = {a.get("band"): a for a in adt_list if a.get("band")}
+    adt_by_stack = {a.get("stack"): a for a in adt_list if a.get("stack")}
     for rad in radios:
-        a = adt_by_band.get(rad.get("operatingFrequencyBand"))
+        a = adt_by_band.get(rad.get("operatingFrequencyBand")) or adt_by_stack.get(rad.get("stack"))
         if a:
-            rad["enable"] = a.get("primaryEnable", rad.get("enable", "1"))
+            raw_en = a.get("primaryEnable")
+            if raw_en is None or str(raw_en).strip() == "":
+                raw_en = rad.get("enable", "0")
+            rad["enable"] = "1" if str(raw_en).strip() == "1" else "0"
             rad["status"] = "Up" if rad["enable"] == "1" else "Down"
             rad["transmitPower"] = a.get("transmitPower", rad.get("transmitPower"))
             rad["channel"] = a.get("channel", rad.get("channel"))

@@ -493,6 +493,78 @@ fi
 """
 
 
+def _is_wifi_port_up(operstate: str, carrier: str, flags_str: str = "") -> bool:
+    st = (operstate or "").strip().lower()
+    car = (carrier or "").strip()
+    fl = (flags_str or "").strip()
+    if fl:
+        try:
+            if not (int(fl, 0) & 1):
+                return False
+        except ValueError:
+            pass
+    if st == "down":
+        return False
+    return st == "up" or car == "1"
+
+
+def _parse_dat_kv(raw: str) -> Dict[str, str]:
+    kv: Dict[str, str] = {}
+    for ln in (raw or "").splitlines():
+        if "=" in ln:
+            k, v = ln.split("=", 1)
+            kv[k.strip()] = v.strip()
+    return kv
+
+
+def _build_ssh_radio_fallback(
+    iface: str,
+    dat_raw: str,
+    iwcfg_raw: str,
+    is_up: bool,
+) -> Dict[str, Any]:
+    kv = _parse_dat_kv(dat_raw)
+    chan = kv.get("Channel", "36" if iface == "rai0" else "1").split(";", 1)[0].strip()
+    m_ch = re.search(r"Channel=(\d+)", iwcfg_raw or "")
+    if m_ch and m_ch.group(1) != "0":
+        chan = m_ch.group(1)
+    ht_bw = kv.get("HT_BW", "").split(";", 1)[0].strip()
+    vht_bw = kv.get("VHT_BW", "").split(";", 1)[0].strip()
+    if iface == "rai0":
+        if vht_bw == "2":
+            bw = "160MHz"
+        elif vht_bw == "1":
+            bw = "80MHz"
+        elif ht_bw == "1":
+            bw = "40MHz"
+        else:
+            bw = "20MHz"
+    else:
+        bw = "40MHz" if ht_bw == "1" else "20MHz"
+    auto_ch = "1" if kv.get("AutoChannelSelect", "0").split(";", 1)[0].strip() != "0" else "0"
+    return {
+        "stack": "2,0,0,0,0,0" if iface == "rai0" else "1,0,0,0,0,0",
+        "name": iface,
+        "operatingFrequencyBand": "5GHz" if iface == "rai0" else "2.4GHz",
+        "enable": "1" if is_up else "0",
+        "status": "Up" if is_up else "Down",
+        "kernel_up": is_up,
+        "autoChannelEnable": auto_ch,
+        "channel": chan or ("36" if iface == "rai0" else "1"),
+        "operatingChannelBandwidth": bw,
+        "currentOperatingChannelBandwidth": bw,
+        "transmitPower": kv.get("TxPower", "100").split(";", 1)[0].strip() or "100",
+        "operatingStandards": "a,n,ac,ax" if iface == "rai0" else "b,g,n,ax",
+        "regulatoryDomain": (kv.get("CountryCode", "BR") or "BR").strip(),
+        "beaconPeriod": kv.get("BeaconPeriod", "100").split(";", 1)[0].strip() or "100",
+        "DTIMPeriod": kv.get("DtimPeriod", "1").split(";", 1)[0].strip() or "1",
+        "RTSThreshold": kv.get("RTSThreshold", "2347").split(";", 1)[0].strip() or "2347",
+        "IEEE80211hEnabled": "1" if kv.get("IEEE80211H", "0").split(";", 1)[0].strip() == "1" else "0",
+        "ATFEnable": "1",
+        "source": "ssh_fallback",
+    }
+
+
 def parse_iwpriv_stat(raw: str) -> Dict[str, Any]:
     out: Dict[str, Any] = {
         "temp_c": None,
@@ -1120,10 +1192,20 @@ class WifiEngineeringService:
 
             mark = f"NXDEV_{uuid.uuid4().hex[:6]}"
             shell = (
-                'echo "__W_RA0__"; /usr/sbin/iwpriv ra0 stat 2>&1; '
-                'echo "__W_RAI0__"; /usr/sbin/iwpriv rai0 stat 2>&1; '
-                'echo "__W_MAC0__"; /usr/sbin/iwpriv ra0 get_mac_table 2>&1; '
-                'echo "__W_MAC1__"; /usr/sbin/iwpriv rai0 get_mac_table 2>&1; '
+                'echo "__W_PORTS__"; '
+                '_o0=""; _c0=""; _f0=""; read -r _o0 < /sys/class/net/ra0/operstate 2>/dev/null; read -r _c0 < /sys/class/net/ra0/carrier 2>/dev/null; read -r _f0 < /sys/class/net/ra0/flags 2>/dev/null; '
+                '_o1=""; _c1=""; _f1=""; read -r _o1 < /sys/class/net/rai0/operstate 2>/dev/null; read -r _c1 < /sys/class/net/rai0/carrier 2>/dev/null; read -r _f1 < /sys/class/net/rai0/flags 2>/dev/null; '
+                'echo "ra0:$_o0:$_c0:$_f0"; echo "rai0:$_o1:$_c1:$_f1"; '
+                '_u0=0; if [ $(( ${_f0:-0} & 1 )) -eq 1 ] && [ "$_o0" != "down" ] && { [ "$_o0" = "up" ] || [ "$_c0" = "1" ]; }; then _u0=1; fi; '
+                '_u1=0; if [ $(( ${_f1:-0} & 1 )) -eq 1 ] && [ "$_o1" != "down" ] && { [ "$_o1" = "up" ] || [ "$_c1" = "1" ]; }; then _u1=1; fi; '
+                'echo "__W_DAT0__"; grep -E "^(Channel|AutoChannelSelect|HT_BW|VHT_BW|TxPower|CountryCode|BeaconPeriod|DtimPeriod|RTSThreshold|IEEE80211H|SSID1|HideSSID|NoForwarding)=" /var/Wireless/RT2860AP/mt7915.dbdc.b0.dat 2>/dev/null || true; '
+                'echo "__W_DAT1__"; grep -E "^(Channel|AutoChannelSelect|HT_BW|VHT_BW|TxPower|CountryCode|BeaconPeriod|DtimPeriod|RTSThreshold|IEEE80211H|SSID1|HideSSID|NoForwarding)=" /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat 2>/dev/null || true; '
+                'echo "__W_IWCFG0__"; if [ "$_u0" = "1" ]; then /usr/sbin/iwconfig ra0 2>/dev/null | grep -E "ESSID:|Channel=" || true; fi; '
+                'echo "__W_IWCFG1__"; if [ "$_u1" = "1" ]; then /usr/sbin/iwconfig rai0 2>/dev/null | grep -E "ESSID:|Channel=" || true; fi; '
+                'echo "__W_RA0__"; if [ "$_u0" = "1" ]; then /usr/sbin/iwpriv ra0 stat 2>&1; fi; '
+                'echo "__W_RAI0__"; if [ "$_u1" = "1" ]; then /usr/sbin/iwpriv rai0 stat 2>&1; fi; '
+                'echo "__W_MAC0__"; if [ "$_u0" = "1" ]; then /usr/sbin/iwpriv ra0 get_mac_table 2>&1; fi; '
+                'echo "__W_MAC1__"; if [ "$_u1" = "1" ]; then /usr/sbin/iwpriv rai0 get_mac_table 2>&1; fi; '
                 f'echo "__W_BASE2__"; '
                 f'mount | grep -q "tmpfs on {MISC_RO_DIR}" && echo "TMPFS=1" || echo "TMPFS=0"; '
                 f'[ -f {T4_PRIMED_FLAG} ] && echo "PRIMED=1" || echo "PRIMED=0"; '
@@ -1134,11 +1216,9 @@ class WifiEngineeringService:
                 f'if [ -d {LOCK_160_DIR} ] && kill -0 "$(cat {LOCK_160_DIR}/pid 2>/dev/null)" 2>/dev/null; then echo "LOCKED=1"; else echo "LOCKED=0"; fi; '
                 f'grep -q "^DisableCalFree=1" {DAT_5G_PATH} 2>/dev/null && echo "DCF=1" || echo "DCF=0"; '
                 f'cat {STATUS_160_FILE} 2>/dev/null || true; '
-                '/usr/sbin/iwpriv rai0 e2p 52 2>&1; '
-                '/usr/sbin/iwpriv rai0 e2p 190 2>&1; '
-                '/usr/sbin/iwpriv rai0 e2p 197 2>&1; '
-                f'echo "__W_DEV5__"; echo "{mark}" > /dev/kmsg 2>/dev/null || true; '
-                '/usr/sbin/iwpriv rai0 show devinfo >/dev/null 2>&1; dmesg | tail -n 500; '
+                'if [ "$_u1" = "1" ]; then /usr/sbin/iwpriv rai0 e2p 52 2>&1; /usr/sbin/iwpriv rai0 e2p 190 2>&1; /usr/sbin/iwpriv rai0 e2p 197 2>&1; fi; '
+                f'echo "__W_DEV5__"; if [ "$_u1" = "1" ]; then echo "{mark}" > /dev/kmsg 2>/dev/null || true; '
+                '/usr/sbin/iwpriv rai0 show devinfo >/dev/null 2>&1; dmesg | tail -n 500; fi; '
                 'echo "__W_END__"'
             )
             raw = self.ssh.run_shell(shell, timeout=15.0, retry=True)
@@ -1147,37 +1227,103 @@ class WifiEngineeringService:
                 m = re.search(rf"__W_{k}__\s*(.*?)(?=__W_[A-Z0-9]+__|$)", raw, re.S)
                 return m.group(1).strip() if m else ""
 
+            kernel_ports: Dict[str, Dict[str, Any]] = {}
+            for ln in sec("PORTS").splitlines():
+                p = ln.split(":")
+                if len(p) >= 3:
+                    st_p = p[1].strip()
+                    car_p = p[2].strip()
+                    fl_p = p[3].strip() if len(p) >= 4 else ""
+                    kernel_ports[p[0].strip()] = {
+                        "state": st_p,
+                        "carrier": car_p,
+                        "flags": fl_p,
+                        "up": _is_wifi_port_up(st_p, car_p, fl_p),
+                    }
+
             stats = {
                 "ra0": parse_iwpriv_stat(sec("RA0")),
                 "rai0": parse_iwpriv_stat(sec("RAI0")),
             }
             base2 = parse_base2_status(sec("BASE2"))
             self.last_base2 = base2
+            rai0_up = bool(kernel_ports.get("rai0", {}).get("up")) if "rai0" in kernel_ports else True
             dev5_raw = sec("DEV5")
             if mark in dev5_raw:
                 dev5_raw = dev5_raw.rsplit(mark, 1)[-1]
-            driver_5g = parse_devinfo_5g(dev5_raw)
+            driver_5g = parse_devinfo_5g(dev5_raw) if rai0_up else {
+                "bw": None,
+                "bw_raw": None,
+                "channel": None,
+                "cen_ch": None,
+                "vht_bw": None,
+                "is_160mhz": False,
+            }
             self.last_driver_5g = driver_5g
 
-            # Sincroniza estado real de DEV2_ADT_WIFI_COMMON
-            _sync_radios_from_adt(radios, adt_list)
-            adt_by_band = {a.get("band"): a for a in adt_list}
+            dat_by_iface = {"ra0": sec("DAT0"), "rai0": sec("DAT1")}
+            iwcfg_by_iface = {"ra0": sec("IWCFG0"), "rai0": sec("IWCFG1")}
+
+            # Sincroniza estado real de DEV2_ADT_WIFI_COMMON; se TR-181 falhar (ex.: sessão web em 192.168.1.1),
+            # monta fallback fiel via SSH (/sys/class/net + mt7915.dbdc.b*.dat) para nunca exibir ON em rádio desligado.
+            if radios:
+                _sync_radios_from_adt(radios, adt_list)
+                ssid_by_name = {s.get("name"): s for s in ssids if s.get("name")}
+                for rad in radios:
+                    nm = rad.get("name")
+                    if not adt_list and nm in ssid_by_name:
+                        s_obj = ssid_by_name[nm]
+                        s_en = str(s_obj.get("enable", "0")).strip()
+                        s_st = str(s_obj.get("status", "")).strip().lower()
+                        is_en = s_en == "1" and s_st != "down"
+                        rad["enable"] = "1" if is_en else "0"
+                        rad["status"] = "Up" if is_en else "Down"
+                    if nm in kernel_ports:
+                        k_up = bool(kernel_ports[nm]["up"])
+                        rad["kernel_up"] = k_up
+                        if not k_up and not (nm == "rai0" and base2.get("applying")):
+                            rad["enable"] = "0"
+                            rad["status"] = "Down"
+            else:
+                for nm in ("ra0", "rai0"):
+                    k_up = bool(kernel_ports.get(nm, {}).get("up", False))
+                    radios.append(_build_ssh_radio_fallback(nm, dat_by_iface[nm], iwcfg_by_iface[nm], k_up))
+
+            adt_by_band = {a.get("band"): a for a in adt_list if a.get("band")}
 
             primary_networks: Dict[str, Dict[str, Any]] = {}
             for nm, band in (("ra0", "2.4GHz"), ("rai0", "5GHz")):
                 a = adt_by_band.get(band)
+                k_up = bool(kernel_ports.get(nm, {}).get("up", False)) if nm in kernel_ports else None
                 if a:
+                    en_val = "1" if str(a.get("primaryEnable", "0")).strip() == "1" else "0"
+                    if k_up is False and not (nm == "rai0" and base2.get("applying")):
+                        en_val = "0"
                     # Nunca expor primaryPSK em texto puro no JSON!
                     primary_networks[nm] = {
                         "iface": nm,
                         "stack": a.get("stack"),
                         "ssid": a.get("primarySSID", ""),
-                        "enable": a.get("primaryEnable", "1"),
+                        "enable": en_val,
                         "hidden": a.get("primarySSIDAdvertise") == "0",
                         "isolation": a.get("primaryIsolationEnable") == "1",
                         "mode_enabled": a.get("primaryModeEnabled", "WPA2-WPA3-Personal"),
                         "encryption": a.get("primaryWPAWPA2EncryptionMode", "AES"),
                         "has_password": bool(a.get("primaryPSK")),
+                        "password": "",
+                    }
+                else:
+                    kv = _parse_dat_kv(dat_by_iface[nm])
+                    primary_networks[nm] = {
+                        "iface": nm,
+                        "stack": "2,0,0,0,0,0" if nm == "rai0" else "1,0,0,0,0,0",
+                        "ssid": kv.get("SSID1", ""),
+                        "enable": "1" if k_up else "0",
+                        "hidden": kv.get("HideSSID", "0").split(";", 1)[0].strip() == "1",
+                        "isolation": kv.get("NoForwarding", "0").split(";", 1)[0].strip() == "1",
+                        "mode_enabled": "WPA2-WPA3-Personal",
+                        "encryption": "AES",
+                        "has_password": True,
                         "password": "",
                     }
 
@@ -1191,6 +1337,8 @@ class WifiEngineeringService:
                 "base2": base2,
                 "guard_160": self.get_guard_status(),
                 "mac_tables": {"ra0": sec("MAC0"), "rai0": sec("MAC1")},
+                "kernel_ports": kernel_ports,
+                "tr181_ok": not bool(errors),
                 "errors": errors,
             }
 
@@ -1338,6 +1486,14 @@ class WifiEngineeringService:
                 res = self.api.dm("DEV2_ADT_WIFI_COMMON", "so", {"stack": stack, "primaryEnable": "0"})
                 if is_5g and (res.get("success") or res.get("errorcode") == 0):
                     self.set_160_guard(False)
+                    self.last_driver_5g = {
+                        "bw": None,
+                        "bw_raw": None,
+                        "channel": None,
+                        "cen_ch": None,
+                        "vht_bw": None,
+                        "is_160mhz": False,
+                    }
                     try:
                         self.restore_stock_5g_eeprom(reload_iface=False)
                     except Exception:

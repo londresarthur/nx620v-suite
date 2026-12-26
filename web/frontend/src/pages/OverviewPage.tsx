@@ -246,6 +246,19 @@ export const OverviewPage: React.FC = () => {
     [chartMode, theme]
   );
 
+  const r2Port = sys.ports?.ra0;
+  const r5Port = sys.ports?.rai0;
+  const r2Off =
+    r2.enable === '0' ||
+    r2.status?.toLowerCase() === 'down' ||
+    r2Port?.up === false;
+  const r2Up = !r2Off && (r2.enable === '1' || r2.status?.toLowerCase() === 'up' || r2Port?.up === true);
+  const r5Off =
+    r5.enable === '0' ||
+    r5.status?.toLowerCase() === 'down' ||
+    r5Port?.up === false;
+  const r5Up = !r5Off && (r5.enable === '1' || r5.status?.toLowerCase() === 'up' || r5Port?.up === true);
+
   const pinQuery = getUiPin() ? `&pin=${encodeURIComponent(getUiPin())}` : '';
   const wanIface = telemetry?.wan_iface || 'ccmni2';
   const portItems = [
@@ -460,22 +473,23 @@ export const OverviewPage: React.FC = () => {
             <CardContent>
               <Stack direction="row" justifyContent="space-between" alignItems="center" mb={1}>
                 <Stack direction="row" spacing={0.75} alignItems="center">
-                  <WifiRoundedIcon sx={{ fontSize: 18, color: 'success.main' }} />
+                  <WifiRoundedIcon sx={{ fontSize: 18, color: r2Up ? 'success.main' : 'text.disabled' }} />
                   <Typography variant="subtitle2" color="text.secondary">
                     {t('overview.wifi24')} · ra0
                   </Typography>
                 </Stack>
                 <Chip
                   size="small"
-                  label={r2.enable === '0' ? 'OFF' : r2.status || 'UP'}
+                  label={r2Off ? 'OFF' : r2Up ? r2.status || 'UP' : '--'}
                   sx={{
-                    bgcolor: r2.enable === '0' ? theme.m3.surfaceContainerHigh : theme.m3.successContainer,
-                    color: r2.enable === '0' ? theme.m3.onSurfaceVariant : theme.m3.onSuccessContainer,
+                    bgcolor: r2Up ? theme.m3.successContainer : theme.m3.surfaceContainerHigh,
+                    color: r2Up ? theme.m3.onSuccessContainer : theme.m3.onSurfaceVariant,
                   }}
                 />
               </Stack>
               <Typography variant="h6" sx={{ fontFamily: theme.m3.monoFont, fontWeight: 600 }}>
-                CH {r2.channel || '--'} · {r2.currentOperatingChannelBandwidth || r2.operatingChannelBandwidth || '--'}
+                CH {r2.channel || '--'} ·{' '}
+                {r2Off ? 'OFF' : r2.currentOperatingChannelBandwidth || r2.operatingChannelBandwidth || '--'}
               </Typography>
               <Typography variant="caption" color="text.secondary" sx={{ fontFamily: theme.m3.monoFont }}>
                 TxP {r2.transmitPower || '--'}% · {wl2.temp_c ?? '--'} °C
@@ -499,25 +513,25 @@ export const OverviewPage: React.FC = () => {
             <CardContent>
               <Stack direction="row" justifyContent="space-between" alignItems="center" mb={1}>
                 <Stack direction="row" spacing={0.75} alignItems="center">
-                  <WifiRoundedIcon sx={{ fontSize: 18, color: 'info.main' }} />
+                  <WifiRoundedIcon sx={{ fontSize: 18, color: r5Up ? 'info.main' : 'text.disabled' }} />
                   <Typography variant="subtitle2" color="text.secondary">
                     {t('overview.wifi5')} · rai0
                   </Typography>
                 </Stack>
                 <Chip
                   size="small"
-                  label={r5.enable === '0' ? 'OFF' : r5.status || 'UP'}
+                  label={r5Off ? 'OFF' : r5Up ? r5.status || 'UP' : '--'}
                   sx={{
-                    bgcolor: r5.enable === '0' ? theme.m3.surfaceContainerHigh : theme.m3.infoContainer,
-                    color: r5.enable === '0' ? theme.m3.onSurfaceVariant : theme.m3.onInfoContainer,
+                    bgcolor: r5Up ? theme.m3.infoContainer : theme.m3.surfaceContainerHigh,
+                    color: r5Up ? theme.m3.onInfoContainer : theme.m3.onSurfaceVariant,
                   }}
                 />
               </Stack>
               <Typography variant="h6" sx={{ fontFamily: theme.m3.monoFont, fontWeight: 600 }}>
-                CH {r5.enable !== '0' && d5.is_160mhz && d5.channel ? d5.channel : r5.channel || '--'} ·{' '}
-                {r5.enable === '0'
+                CH {r5Up && d5.is_160mhz && d5.channel ? d5.channel : r5.channel || '--'} ·{' '}
+                {r5Off
                   ? 'OFF'
-                  : d5.is_160mhz
+                  : r5Up && d5.is_160mhz
                     ? '160MHz'
                     : r5.currentOperatingChannelBandwidth || r5.operatingChannelBandwidth || '--'}
               </Typography>

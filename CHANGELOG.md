@@ -4,6 +4,20 @@ Registro de todas as alterações relevantes do projeto **nx620v-suite**, organi
 
 ---
 
+## 2026-12-26 — Correção do estado ON/OFF do Wi-Fi no painel (fallback SSH, `IFF_UP` e sem falso `ON`/`UP`)
+
+### Corrigido (`web/backend/wifi_service.py`, `modem_service.py`, `tplink_api.py`, `app.py`, `web/frontend/`)
+- **Aba Wi-Fi não exibe mais `ON` falso quando o rádio está desativado ou TR-181 falha (`wifi_service.py`, `WifiPage.tsx`):**
+  - `get_full_state()` agora lê `/sys/class/net/{ra0,rai0}/{operstate,carrier,flags}` e `mt7915.dbdc.b0/b1.dat` na mesma chamada SSH, pulando `iwpriv`/`iwconfig`/`show devinfo` em interfaces desligadas (`IFF_UP=0`).
+  - Se a leitura TR-181 falhar (ex.: sessão web ativa em `192.168.1.1`) ou se `DEV2_ADT_WIFI_COMMON` não responder (lembrando que `DEV2_WIFI_RADIO.enable` permanece `1` na TP-Link), o backend monta fallback fiel via SSH e cruza com `DEV2_WIFI_SSID` + `IFF_UP` do kernel.
+  - `WifiPage.tsx` não inicializa mais os selects `Estado` com `'1'` (`ON`) hardcoded: inicia com o estado da telemetria ou `--` até concluir `/api/wifi/state`, exibe banner de aviso quando há erro TR-181, bloqueia `Salvar` antes do carregamento e oculta chip `160 MHz` / estatísticas antigas quando o rádio está `OFF`.
+- **Visão Geral e telemetria SSH (`OverviewPage.tsx`, `modem_service.py`, `tplink_api.py`, `app.py`):**
+  - Cards Wi-Fi 2.4 GHz / 5 GHz em `OverviewPage.tsx` não usam mais `'UP'` como fallback quando os dados ainda não chegaram (exibem `--`), cruzam `sys.ports.{ra0,rai0}.up` e mostram `OFF` também na linha principal do card 2.4 GHz.
+  - `modem_service.py` passa a validar `IFF_UP` (`flags & 1`) além de `operstate`/`carrier`, coleta `__B_WPORTS__` quando `include_sys_net=False`, limpa métricas em cache ao detectar rádio `Down` e corrige o parser de `VHT_BW`/`HT_BW` multi-BSSID (`2;2;2;2;2;2;2` → `160MHz`).
+  - Endpoints de mutação Wi-Fi (`app.py`) invalidam imediatamente o cache `_last_wifi_ts` e acordam o loop de telemetria (`state.wake()`).
+
+---
+
 ## 2026-12-26 — Telemetria estritamente sob demanda e eliminação de acúmulo de lixo em RAM no NX620v (operação 24/7)
 
 ### Corrigido — Acúmulo de memória/inodes/dmesg no roteador (`ssh_session.py`, `modem_service.py`, `cli/modem_at.py`, `wifi_service.py`, `fan_service.py`)

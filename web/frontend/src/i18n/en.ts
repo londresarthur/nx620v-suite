@@ -151,6 +151,8 @@ const en = {
   },
   wifi: {
     readFull: 'Read Wi-Fi State',
+    tr181FallbackWarn:
+      'TR-181 warning ({{error}}): showing live ON/OFF and channel state via SSH. To save persistent changes, log out of other 192.168.1.1 web sessions.',
     ssid24: '2.4 GHz Network (ra0)',
     ssid5: '5 GHz Network (rai0)',
     ssidName: 'SSID',

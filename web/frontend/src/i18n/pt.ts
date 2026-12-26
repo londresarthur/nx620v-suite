@@ -153,6 +153,8 @@ const pt: TranslationSchema = {
   },
   wifi: {
     readFull: 'Ler Estado Wi-Fi',
+    tr181FallbackWarn:
+      'Aviso TR-181 ({{error}}): exibindo estado real ON/OFF e canal via SSH. Para salvar alterações persistentes, encerre outras sessões web em 192.168.1.1.',
     ssid24: 'Rede 2.4 GHz (ra0)',
     ssid5: 'Rede 5 GHz (rai0)',
     ssidName: 'SSID',

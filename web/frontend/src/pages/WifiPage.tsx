@@ -60,6 +60,7 @@ ChartJS.register(BarElement, CategoryScale, LinearScale, Legend, ChartTooltip);
 
 const CHANNELS_5G = [0, 36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165];
 const VALID_160_CHANNELS = new Set([36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128]);
+const normEnable = (v: unknown): '1' | '0' => (String(v ?? '0').trim() === '1' ? '1' : '0');
 
 interface SsidForm {
   ssid: string;
@@ -126,8 +127,15 @@ export const WifiPage: React.FC = () => {
     isolation: false,
   });
 
-  const [r2, setR2] = useState<Radio2Form>({
-    enable: '1',
+  const telRadios = telemetry?.wifi_radios || telemetry?.web?.wifi_radios || [];
+  const telR2 = telRadios.find((x) => x.name === 'ra0');
+  const telR5 = telRadios.find((x) => x.name === 'rai0');
+
+  const [wifiLoaded, setWifiLoaded] = useState(false);
+  const [tr181Warning, setTr181Warning] = useState<string | null>(null);
+
+  const [r2, setR2] = useState<Radio2Form>(() => ({
+    enable: telR2?.enable != null ? normEnable(telR2.enable) : '',
     autoChannelEnable: '0',
     channel: '1',
     operatingChannelBandwidth: '20MHz',
@@ -138,9 +146,9 @@ export const WifiPage: React.FC = () => {
     DTIMPeriod: '1',
     RTSThreshold: '2347',
     ATFEnable: '1',
-  });
-  const [r5, setR5] = useState<Radio5Form>({
-    enable: '1',
+  }));
+  const [r5, setR5] = useState<Radio5Form>(() => ({
+    enable: telR5?.enable != null ? normEnable(telR5.enable) : '',
     autoChannelEnable: '0',
     channel: '36',
     operatingChannelBandwidth: '80MHz',
@@ -152,7 +160,7 @@ export const WifiPage: React.FC = () => {
     RTSThreshold: '2347',
     IEEE80211hEnabled: '0',
     ATFEnable: '1',
-  });
+  }));
 
   const [txpLive2, setTxpLive2] = useState(100);
   const [txpLive5, setTxpLive5] = useState(100);
@@ -259,16 +267,22 @@ export const WifiPage: React.FC = () => {
   const loadWifiFull = useCallback(async () => {
     try {
       const d = await apiFetch<any>('/api/wifi/state');
+      const errs = d.errors && typeof d.errors === 'object' ? Object.values(d.errors).filter(Boolean) : [];
+      if (errs.length > 0) {
+        setTr181Warning(String(errs[0]));
+      } else {
+        setTr181Warning(null);
+      }
       const rad2 = (d.radios || []).find((x: any) => x.name === 'ra0');
       const rad5 = (d.radios || []).find((x: any) => x.name === 'rai0');
       if (rad2) {
         setStacks((p) => ({ ...p, ra0: rad2.stack || p.ra0 }));
         setR2({
-          enable: rad2.enable || '1',
+          enable: normEnable(rad2.enable),
           autoChannelEnable: rad2.autoChannelEnable || '0',
           channel: rad2.channel || '1',
           operatingChannelBandwidth: rad2.operatingChannelBandwidth || '20MHz',
-          transmitPower: rad2.transmitPower || '100',
+          transmitPower: ['100', '75', '50', '25'].includes(String(rad2.transmitPower)) ? String(rad2.transmitPower) : '100',
           operatingStandards: rad2.operatingStandards || 'b,g,n,ax',
           regulatoryDomain: (rad2.regulatoryDomain || 'BR').trim(),
           beaconPeriod: rad2.beaconPeriod || '100',
@@ -276,19 +290,20 @@ export const WifiPage: React.FC = () => {
           RTSThreshold: rad2.RTSThreshold || '2347',
           ATFEnable: rad2.ATFEnable || '1',
         });
-        setTxpLive2(parseInt(rad2.transmitPower || '100', 10));
+        setTxpLive2(parseInt(rad2.transmitPower || '100', 10) || 100);
       }
       if (rad5) {
         const d5 = d.driver_5g || {};
         setDriver5(d5);
         setStacks((p) => ({ ...p, rai0: rad5.stack || p.rai0 }));
-        const rawCh5 = String(rad5.enable !== '0' && d5.is_160mhz && d5.channel ? d5.channel : rad5.channel || '36');
+        const en5 = normEnable(rad5.enable);
+        const rawCh5 = String(en5 === '1' && d5.is_160mhz && d5.channel ? d5.channel : rad5.channel || '36');
         const safeCh5 = CHANNELS_5G.includes(Number(rawCh5)) ? rawCh5 : '36';
         setR5({
-          enable: rad5.enable || '1',
+          enable: en5,
           autoChannelEnable: rad5.autoChannelEnable || '0',
           channel: safeCh5,
-          operatingChannelBandwidth: rad5.enable !== '0' && d5.is_160mhz ? '160MHz' : rad5.operatingChannelBandwidth || '80MHz',
+          operatingChannelBandwidth: en5 === '1' && d5.is_160mhz ? '160MHz' : rad5.operatingChannelBandwidth || '80MHz',
           transmitPower: ['100', '75', '50', '25'].includes(String(rad5.transmitPower)) ? String(rad5.transmitPower) : '100',
           operatingStandards: rad5.operatingStandards || 'a,n,ac,ax',
           regulatoryDomain: (rad5.regulatoryDomain || 'BR').trim(),
@@ -299,6 +314,9 @@ export const WifiPage: React.FC = () => {
           ATFEnable: rad5.ATFEnable || '1',
         });
         setTxpLive5(parseInt(rad5.transmitPower || '100', 10) || 100);
+      }
+      if (rad2 || rad5) {
+        setWifiLoaded(true);
       }
       if (d.base2) setBase2(d.base2);
       if (d.guard_160) setWifi160Guard(d.guard_160);
@@ -351,13 +369,17 @@ export const WifiPage: React.FC = () => {
   const wl2 = telemetry?.wifi_live?.ra0;
   const wl5 = telemetry?.wifi_live?.rai0;
   const liveHdr2 =
-    wl2?.temp_c != null
-      ? `${wl2.temp_c}°C · Util ${wl2.util_pct ?? '--'}% · TX PER ${wl2.tx_per ?? '--'}% · RX ${wl2.rx_per ?? '--'}%`
-      : statHdr2;
+    r2.enable === '0'
+      ? t('common.off')
+      : wl2?.temp_c != null
+        ? `${wl2.temp_c}°C · Util ${wl2.util_pct ?? '--'}% · TX PER ${wl2.tx_per ?? '--'}% · RX ${wl2.rx_per ?? '--'}%`
+        : statHdr2;
   const liveHdr5 =
-    wl5?.temp_c != null
-      ? `${wl5.temp_c}°C · Util ${wl5.util_pct ?? '--'}% · TX PER ${wl5.tx_per ?? '--'}% · RX ${wl5.rx_per ?? '--'}%`
-      : statHdr5;
+    r5.enable === '0'
+      ? t('common.off')
+      : wl5?.temp_c != null
+        ? `${wl5.temp_c}°C · Util ${wl5.util_pct ?? '--'}% · TX PER ${wl5.tx_per ?? '--'}% · RX ${wl5.rx_per ?? '--'}%`
+        : statHdr5;
 
   const saveSsid = async (iface: 'ra0' | 'rai0') => {
     const f = iface === 'ra0' ? ssid2 : ssid5;
@@ -622,6 +644,14 @@ export const WifiPage: React.FC = () => {
         </Button>
       </Stack>
 
+      {tr181Warning && (
+        <Alert severity="warning" variant="outlined">
+          <Typography variant="caption">
+            {t('wifi.tr181FallbackWarn', { error: tr181Warning })}
+          </Typography>
+        </Alert>
+      )}
+
       {/* SSID Cards */}
       <Grid container spacing={2}>
         <Grid size={{ xs: 12, lg: 6 }}>
@@ -642,7 +672,17 @@ export const WifiPage: React.FC = () => {
                 <Grid size={{ xs: 6, sm: 4 }}>
                   <FormControl size="small" fullWidth>
                     <InputLabel>{t('wifi.state')}</InputLabel>
-                    <Select label={t('wifi.state')} value={r2.enable} onChange={(e) => setR2({ ...r2, enable: e.target.value })}>
+                    <Select
+                      label={t('wifi.state')}
+                      value={r2.enable}
+                      displayEmpty
+                      onChange={(e) => setR2({ ...r2, enable: e.target.value })}
+                    >
+                      {!r2.enable && (
+                        <MenuItem value="" disabled>
+                          --
+                        </MenuItem>
+                      )}
                       <MenuItem value="1">{t('common.on')}</MenuItem>
                       <MenuItem value="0">{t('common.off')}</MenuItem>
                     </Select>
@@ -773,7 +813,7 @@ export const WifiPage: React.FC = () => {
               )}
 
               <Box sx={{ display: 'flex', justifyContent: 'flex-end' }}>
-                <Button size="small" variant="contained" disabled={savingRadio} onClick={() => saveRadio('ra0')}>
+                <Button size="small" variant="contained" disabled={!wifiLoaded || savingRadio} onClick={() => saveRadio('ra0')}>
                   {savingRadio ? t('wifi.savingRadio') : t('wifi.saveRadio')}
                 </Button>
               </Box>
@@ -809,7 +849,7 @@ export const WifiPage: React.FC = () => {
                       label={t('wifi.calibrating160')}
                       sx={{ bgcolor: theme.m3.primaryContainer, color: theme.m3.onPrimaryContainer }}
                     />
-                  ) : driver5.is_160mhz ? (
+                  ) : r5.enable === '1' && driver5.is_160mhz ? (
                     <Chip
                       size="small"
                       label={`160 MHz · CH ${driver5.channel || 36}`}
@@ -840,7 +880,17 @@ export const WifiPage: React.FC = () => {
                 <Grid size={{ xs: 6, sm: 4 }}>
                   <FormControl size="small" fullWidth>
                     <InputLabel>{t('wifi.state')}</InputLabel>
-                    <Select label={t('wifi.state')} value={r5.enable} onChange={(e) => setR5({ ...r5, enable: e.target.value })}>
+                    <Select
+                      label={t('wifi.state')}
+                      value={r5.enable}
+                      displayEmpty
+                      onChange={(e) => setR5({ ...r5, enable: e.target.value })}
+                    >
+                      {!r5.enable && (
+                        <MenuItem value="" disabled>
+                          --
+                        </MenuItem>
+                      )}
                       <MenuItem value="1">{t('common.on')}</MenuItem>
                       <MenuItem value="0">{t('common.off')}</MenuItem>
                     </Select>
@@ -1002,7 +1052,7 @@ export const WifiPage: React.FC = () => {
               )}
 
               <Box sx={{ display: 'flex', justifyContent: 'flex-end' }}>
-                <Button size="small" variant="contained" disabled={savingRadio} onClick={() => saveRadio('rai0')}>
+                <Button size="small" variant="contained" disabled={!wifiLoaded || savingRadio} onClick={() => saveRadio('rai0')}>
                   {savingRadio ? t('wifi.savingRadio') : t('wifi.saveRadio')}
                 </Button>
               </Box>

@@ -1173,7 +1173,10 @@ async def wifi_state():
 
 @app.post("/api/wifi/radio", dependencies=[Depends(check_pin)])
 async def wifi_update_radio(req: WifiRadioUpdateReq):
-    return await asyncio.to_thread(wifi_svc.update_radio_tr181, req.stack, req.updates)
+    res = await asyncio.to_thread(wifi_svc.update_radio_tr181, req.stack, req.updates)
+    modem_svc._last_wifi_ts = 0.0
+    state.wake()
+    return res
 
 
 @app.post("/api/wifi/iwpriv", dependencies=[Depends(check_pin)])
@@ -1188,7 +1191,7 @@ async def wifi_survey(iface: str = Query(default="ra0")):
 
 @app.post("/api/wifi/force-160", dependencies=[Depends(check_pin)])
 async def wifi_force_160(req: WifiForce160Req):
-    return await asyncio.to_thread(
+    res = await asyncio.to_thread(
         wifi_svc.apply_160mhz_live,
         req.channel,
         req.enable_guard,
@@ -1196,6 +1199,9 @@ async def wifi_force_160(req: WifiForce160Req):
         req.calibrate_base2,
         req.force_reprime,
     )
+    modem_svc._last_wifi_ts = 0.0
+    state.wake()
+    return res
 
 
 @app.post("/api/wifi/revert-160-ram", dependencies=[Depends(check_pin)])
@@ -1203,6 +1209,8 @@ async def wifi_revert_160_ram():
     wifi_svc.set_160_guard(False)
     res = await asyncio.to_thread(wifi_svc.restore_stock_5g_eeprom, True)
     res["guard"] = wifi_svc.get_guard_status()
+    modem_svc._last_wifi_ts = 0.0
+    state.wake()
     return res
 
 
@@ -1216,7 +1224,7 @@ async def wifi_guard_160(req: WifiGuard160Req):
 @app.post("/api/wifi/ssid", dependencies=[Depends(check_pin)])
 async def wifi_update_ssid(req: WifiSsidUpdateReq):
     try:
-        return await asyncio.to_thread(
+        res = await asyncio.to_thread(
             wifi_svc.update_ssid_security,
             req.iface,
             req.ssid,
@@ -1225,6 +1233,9 @@ async def wifi_update_ssid(req: WifiSsidUpdateReq):
             req.hidden,
             req.isolation,
         )
+        modem_svc._last_wifi_ts = 0.0
+        state.wake()
+        return res
     except ValueError as e:
         raise HTTPException(400, str(e))
 
