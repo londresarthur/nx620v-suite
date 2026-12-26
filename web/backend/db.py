@@ -152,12 +152,37 @@ class AppDatabase:
                 CREATE INDEX IF NOT EXISTS idx_anatel_uf ON anatel_sites(uf);
                 CREATE INDEX IF NOT EXISTS idx_anatel_latlon ON anatel_sites(lat, lon);
                 CREATE INDEX IF NOT EXISTS idx_anatel_entity ON anatel_sites(entity);
+
+                CREATE TABLE IF NOT EXISTS speedtest_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts REAL NOT NULL,
+                    kind TEXT NOT NULL,
+                    dl_mbps REAL,
+                    ul_mbps REAL,
+                    ping_ms REAL,
+                    jitter_ms REAL,
+                    packet_loss REAL,
+                    dl_latency_ms REAL,
+                    ul_latency_ms REAL,
+                    iface TEXT DEFAULT '',
+                    server_id INTEGER,
+                    server_name TEXT DEFAULT '',
+                    server_location TEXT DEFAULT '',
+                    isp TEXT DEFAULT '',
+                    result_url TEXT DEFAULT '',
+                    note TEXT DEFAULT '',
+                    rf_summary TEXT DEFAULT '',
+                    result_json TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_speedtest_runs_ts ON speedtest_runs(ts DESC);
+                CREATE INDEX IF NOT EXISTS idx_speedtest_runs_kind ON speedtest_runs(kind, ts DESC);
                 """
             )
             defaults = {
                 "router_host": DEFAULT_HOST,
                 "admin_pass": DEFAULT_ADMIN_PASS,
                 "user_pass": DEFAULT_USER_PASS,
+                "ookla_eula_accepted": "0",
                 "antenna_lat": "",
                 "antenna_lon": "",
                 "poll_interval_sec": "2.0",
@@ -602,3 +627,88 @@ class AppDatabase:
                 d["techs"] = _safe_json_loads(d.pop("techs_json"), [])
                 out.append(d)
             return out
+
+    # ---------------- Speedtest history (WAN Ookla + LAN nx_speedd) ----------------
+    def add_speedtest_run(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        ts_val = float(record.get("ts") or time.time())
+        kind = str(record.get("kind") or "wan").strip().lower()
+        if kind not in ("wan", "lan"):
+            kind = "wan"
+        payload_json = json.dumps(record.get("result") or {}, ensure_ascii=False)
+        with self._lock, self._connect() as con:
+            cur = con.execute(
+                """
+                INSERT INTO speedtest_runs (
+                    ts, kind, dl_mbps, ul_mbps, ping_ms, jitter_ms, packet_loss,
+                    dl_latency_ms, ul_latency_ms, iface, server_id, server_name,
+                    server_location, isp, result_url, note, rf_summary, result_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ts_val,
+                    kind,
+                    record.get("dl_mbps"),
+                    record.get("ul_mbps"),
+                    record.get("ping_ms"),
+                    record.get("jitter_ms"),
+                    record.get("packet_loss"),
+                    record.get("dl_latency_ms"),
+                    record.get("ul_latency_ms"),
+                    str(record.get("iface") or ""),
+                    record.get("server_id"),
+                    str(record.get("server_name") or ""),
+                    str(record.get("server_location") or ""),
+                    str(record.get("isp") or ""),
+                    str(record.get("result_url") or ""),
+                    str(record.get("note") or "")[:300],
+                    str(record.get("rf_summary") or "")[:300],
+                    payload_json,
+                ),
+            )
+            run_id = int(cur.lastrowid)
+            row = con.execute("SELECT * FROM speedtest_runs WHERE id = ?", (run_id,)).fetchone()
+            return self._row_to_speedtest_run(row)
+
+    @staticmethod
+    def _row_to_speedtest_run(row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        d["result"] = _safe_json_loads(d.pop("result_json", "{}"), {})
+        return d
+
+    def list_speedtest_runs(self, kind: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
+        safe_limit = max(1, min(500, int(limit or 100)))
+        clean_kind = (kind or "").strip().lower()
+        with self._lock, self._connect() as con:
+            if clean_kind in ("wan", "lan"):
+                rows = con.execute(
+                    "SELECT * FROM speedtest_runs WHERE kind = ? ORDER BY ts DESC, id DESC LIMIT ?",
+                    (clean_kind, safe_limit),
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    "SELECT * FROM speedtest_runs ORDER BY ts DESC, id DESC LIMIT ?",
+                    (safe_limit,),
+                ).fetchall()
+            return [self._row_to_speedtest_run(r) for r in rows]
+
+    def update_speedtest_note(self, run_id: int, note: str) -> bool:
+        with self._lock, self._connect() as con:
+            cur = con.execute(
+                "UPDATE speedtest_runs SET note = ? WHERE id = ?",
+                (str(note or "")[:300], int(run_id)),
+            )
+            return cur.rowcount > 0
+
+    def delete_speedtest_run(self, run_id: int) -> bool:
+        with self._lock, self._connect() as con:
+            cur = con.execute("DELETE FROM speedtest_runs WHERE id = ?", (int(run_id),))
+            return cur.rowcount > 0
+
+    def clear_speedtest_runs(self, kind: Optional[str] = None) -> int:
+        clean_kind = (kind or "").strip().lower()
+        with self._lock, self._connect() as con:
+            if clean_kind in ("wan", "lan"):
+                cur = con.execute("DELETE FROM speedtest_runs WHERE kind = ?", (clean_kind,))
+            else:
+                cur = con.execute("DELETE FROM speedtest_runs")
+            return int(cur.rowcount or 0)

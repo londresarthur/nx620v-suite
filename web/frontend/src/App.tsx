@@ -5,6 +5,7 @@ import { createM3Theme } from './theme/m3Theme';
 import { AppShell } from './components/AppShell';
 import { GlobalModals } from './components/GlobalModals';
 import { OverviewPage } from './pages/OverviewPage';
+import { SpeedtestPage } from './pages/SpeedtestPage';
 import { StarlinkPage } from './pages/StarlinkPage';
 import { WifiPage } from './pages/WifiPage';
 import { AnatelPage } from './pages/AnatelPage';
@@ -27,6 +28,7 @@ const ThemedContent: React.FC = () => {
       <CssBaseline />
       <AppShell>
         {activeTab === 'live' && <OverviewPage />}
+        {activeTab === 'speedtest' && <SpeedtestPage />}
         {activeTab === 'starlink' && <StarlinkPage />}
         {activeTab === 'wifi' && <WifiPage />}
         {activeTab === 'anatel' && <AnatelPage />}

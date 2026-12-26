@@ -26,6 +26,7 @@ import {
   useTheme,
 } from '@mui/material';
 import DashboardRoundedIcon from '@mui/icons-material/DashboardRounded';
+import SpeedRoundedIcon from '@mui/icons-material/SpeedRounded';
 import SatelliteAltRoundedIcon from '@mui/icons-material/SatelliteAltRounded';
 import WifiRoundedIcon from '@mui/icons-material/WifiRounded';
 import MapRoundedIcon from '@mui/icons-material/MapRounded';
@@ -60,6 +61,7 @@ interface NavDef {
 
 const NAV_ITEMS: NavDef[] = [
   { id: 'live', labelKey: 'nav.live', icon: <DashboardRoundedIcon /> },
+  { id: 'speedtest', labelKey: 'nav.speedtest', icon: <SpeedRoundedIcon /> },
   { id: 'starlink', labelKey: 'nav.starlink', icon: <SatelliteAltRoundedIcon /> },
   { id: 'wifi', labelKey: 'nav.wifi', icon: <WifiRoundedIcon /> },
   { id: 'anatel', labelKey: 'nav.anatel', icon: <MapRoundedIcon /> },
@@ -125,6 +127,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
   const quickActions = useMemo<QuickAction[]>(
     () => [
       { label: t('nav.live'), category: 'Tab', run: () => setActiveTab('live') },
+      { label: t('nav.speedtest'), category: 'Tab', run: () => setActiveTab('speedtest') },
       { label: t('nav.starlink'), category: 'Tab', run: () => setActiveTab('starlink') },
       { label: t('nav.wifi'), category: 'Tab', run: () => setActiveTab('wifi') },
       { label: t('nav.anatel'), category: 'Tab', run: () => setActiveTab('anatel') },

@@ -772,6 +772,150 @@ def _load_speedtest_mod():
     return mod
 
 
+class _ModemSSHBridgeAdapter:
+    """Adapta RG500LModem (cli/modem_at.py) para a interface de PersistentSSHBridge usada em speedtest_service."""
+
+    def __init__(self, modem: RG500LModem):
+        self._modem = modem
+        self.host = modem.host
+
+    def ensure_connected(self) -> None:
+        return None
+
+    def get_credentials(self) -> tuple[str, str, str, int]:
+        return (self._modem.host, self._modem.user, self._modem.password, int(getattr(self._modem, "port", 22) or 22))
+
+    def run_shell(self, command: str, timeout: float = 20.0, retry: bool = False) -> str:
+        return self._modem.run_shell([command], timeout=timeout)
+
+
+def cmd_wan_speedtest(
+    modem: RG500LModem,
+    *,
+    install: bool = False,
+    reinstall: bool = False,
+    uninstall: bool = False,
+    list_servers: bool = False,
+    server_id: Optional[int] = None,
+    iface: str = "",
+    accept_license: bool = False,
+    as_json: bool = False,
+) -> Dict[str, Any]:
+    """Executa Speedtest WAN (Ookla CLI aarch64 em /data/nx620v/) direto pela interface Quectel ccmni*."""
+    spd = _load_speedtest_mod()
+    bridge = _ModemSSHBridgeAdapter(modem)
+
+    if uninstall:
+        st = spd.remove_ookla_from_router(bridge)
+        if as_json:
+            print(json.dumps(st, ensure_ascii=False, indent=2))
+        else:
+            print("Ookla Speedtest CLI removido de /data/nx620v/.")
+        return st
+
+    if install or reinstall:
+        if not accept_license:
+            raise RuntimeError(
+                "Para instalar/usar o Ookla Speedtest CLI (proprietário, uso pessoal/não-comercial), "
+                "passe --accept-license confirmando aceite da EULA/GDPR (https://www.speedtest.net/about/eula)."
+            )
+        if not as_json:
+            print("Baixando release oficial aarch64 (SHA-256) e instalando em /data/nx620v/...")
+        st = spd.install_ookla_on_router(bridge, force=reinstall)
+        if as_json:
+            print(json.dumps(st, ensure_ascii=False, indent=2))
+        else:
+            print(f"Instalado com sucesso em {st['remote_path']} (v{st['version']}, /data livre: {st.get('data_free_mb')} MB).")
+        return st
+
+    st = spd.get_ookla_status(bridge, eula_accepted=accept_license)
+    if not st["installed"]:
+        raise RuntimeError(
+            "Ookla Speedtest CLI não está instalado em /data/nx620v/. "
+            "Execute: python cli/nx620v_suite.py wan-speedtest --install --accept-license"
+        )
+    if not accept_license:
+        raise RuntimeError(
+            "Passe --accept-license para confirmar aceite da EULA/GDPR da Ookla (https://www.speedtest.net/about/eula)."
+        )
+
+    if list_servers:
+        servers = spd.list_nearby_ookla_servers(bridge, refresh=True, iface=iface)
+        if as_json:
+            print(json.dumps({"servers": servers}, ensure_ascii=False, indent=2))
+        else:
+            print(f"Servidores Ookla próximos ({len(servers)}):")
+            for s in servers:
+                print(f"  [{s['id']:>6}] {s['name']} — {s['location']}, {s['country']} ({s['host']})")
+        return {"servers": servers}
+
+    if not as_json:
+        print(
+            f"Iniciando Speedtest WAN Ookla no NX620v (CPU 2,0 GHz + Fan TURBO, iface={iface or st.get('wan_iface') or 'auto'}"
+            + (f", server_id={server_id}" if server_id else ", servidor=auto")
+            + ")..."
+        )
+
+    last_phase = [""]
+
+    def _on_ev(ev: Dict[str, Any]) -> None:
+        if as_json:
+            return
+        et = ev.get("type")
+        if et == "start":
+            srv = ev.get("server") or {}
+            print(f"  Servidor : {srv.get('name')} — {srv.get('location')} (#{srv.get('id')}) | ISP: {ev.get('isp')} | Iface: {ev.get('interface')}")
+        elif et == "ping" and last_phase[0] != "ping":
+            last_phase[0] = "ping"
+            print(f"  Ping     : {ev.get('latency_ms')} ms (jitter {ev.get('jitter_ms')} ms)...", end="\r", flush=True)
+        elif et == "download":
+            last_phase[0] = "download"
+            print(f"  Download : {ev.get('mbps'):>7.1f} Mbps ({int((ev.get('progress') or 0) * 100):>3}%)   ", end="\r", flush=True)
+        elif et == "upload":
+            if last_phase[0] == "download":
+                print()
+            last_phase[0] = "upload"
+            print(f"  Upload   : {ev.get('mbps'):>7.1f} Mbps ({int((ev.get('progress') or 0) * 100):>3}%)   ", end="\r", flush=True)
+
+    res = spd.run_wan_speedtest(
+        ssh_bridge=bridge,
+        server_id=server_id,
+        iface=iface,
+        use_boost=True,
+        on_event=_on_ev,
+    )
+    if as_json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return res
+
+    print()
+    ping = res.get("ping") or {}
+    dl = res.get("download") or {}
+    ul = res.get("upload") or {}
+    srv = res.get("server") or {}
+    print(f"\n=== Speedtest WAN Quectel ({res.get('iface')}) — {res.get('isp')} ===")
+    print(f"  Servidor  : {srv.get('name')} — {srv.get('location')}, {srv.get('country')} (#{srv.get('id')})")
+    print(
+        f"  Ping      : {ping.get('latency_ms')} ms (jitter {ping.get('jitter_ms')} ms, "
+        f"min {ping.get('low_ms')} / max {ping.get('high_ms')} ms)"
+        + (f" | Perda: {res.get('packet_loss')}%" if res.get("packet_loss") is not None else "")
+    )
+    print(
+        f"  Download  : {dl.get('mbps')} Mbps ({(dl.get('bytes') or 0) / 1e6:.1f} MB) | "
+        f"Latência carga: {dl.get('latency_iqm')} ms"
+    )
+    print(
+        f"  Upload    : {ul.get('mbps')} Mbps ({(ul.get('bytes') or 0) / 1e6:.1f} MB) | "
+        f"Latência carga: {ul.get('latency_iqm')} ms"
+    )
+    rf = res.get("rf_snapshot") or {}
+    if rf.get("cpu_busy_pct") is not None:
+        print(f"  CPU NX620v: {rf['cpu_busy_pct']}% (boost 2,0 GHz + Fan TURBO restaurados)")
+    if res.get("result_url"):
+        print(f"  Resultado : {res['result_url']}")
+    return res
+
+
 def cmd_wifi_speedtest(
     modem: RG500LModem,
     host: str,
@@ -1305,6 +1449,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_ws.add_argument("--mode", choices=["both", "dl", "ul"], default="both", help="Direção do teste (padrão: both)")
     p_ws.add_argument("--iface", choices=["rai0", "ra0"], default="rai0", help="Interface Wi-Fi para métricas PER/MCS (padrão: rai0)")
 
+    p_wan = sub.add_parser("wan-speedtest", help="Executa Speedtest WAN (Ookla CLI aarch64 em /data/nx620v/) direto no modem Quectel")
+    p_wan.add_argument("--install", action="store_true", help="Instala o binário oficial Ookla aarch64 + cacert.pem em /data/nx620v/")
+    p_wan.add_argument("--reinstall", action="store_true", help="Força reinstalação do binário Ookla em /data/nx620v/")
+    p_wan.add_argument("--uninstall", action="store_true", help="Remove /data/nx620v/speedtest e cacert.pem do roteador")
+    p_wan.add_argument("--servers", action="store_true", help="Lista os servidores Ookla mais próximos")
+    p_wan.add_argument("--server-id", type=int, default=None, help="ID de um servidor Ookla específico (padrão: automático)")
+    p_wan.add_argument("--iface", default="", help="Interface WAN celular (padrão: detecta via /proc/net/route, ex.: ccmni2)")
+    p_wan.add_argument("--accept-license", action="store_true", help="Confirma aceite da EULA/GDPR da Ookla para uso pessoal/não-comercial")
+    p_wan.add_argument("--json", action="store_true", help="Imprime saída estruturada em JSON")
+
     p_wp = sub.add_parser(
         "wifi-precal",
         help="Protótipo CLI Nível 2 (100%% RAM): Pre-Cal DPD 5 GHz portátil via módulo .ko (check/generate/apply/status/unload)",
@@ -1426,6 +1580,18 @@ def main() -> int:
             streams=args.streams,
             mode=args.mode,
             iface=args.iface,
+        )
+    elif args.command == "wan-speedtest":
+        cmd_wan_speedtest(
+            modem,
+            install=args.install,
+            reinstall=args.reinstall,
+            uninstall=args.uninstall,
+            list_servers=args.servers,
+            server_id=args.server_id,
+            iface=args.iface,
+            accept_license=args.accept_license,
+            as_json=args.json,
         )
     elif args.command == "wifi-precal":
         kmod_dir = Path(__file__).resolve().parent.parent / "tools" / "nx_precal_kmod"

@@ -60,6 +60,8 @@ class FanService:
         self.last_peak_temp: Optional[float] = None
         self.last_peak_sensor: str = ""
         self.emergency_override: bool = False
+        self._boost_depth: int = 0
+        self._boost_prev_gear: int = 0
         self._last_uptime: Optional[int] = self._load_persisted_uptime()
         self.config = self._load_cfg()
 
@@ -139,6 +141,45 @@ class FanService:
         parts.append(f"/lib/fan_speed set {gear}")
         self.ssh.run_shell("; ".join(parts), timeout=8.0)
         self.last_gear = gear
+
+    def acquire_turbo_boost(self) -> Dict[str, Any]:
+        """Força ventoinha em TURBO (100%) temporariamente (ex.: durante Speedtest), preservando o estado anterior."""
+        with self._lock:
+            if self._boost_depth == 0:
+                self._boost_prev_gear = self.last_gear
+            self._boost_depth += 1
+            prev_mode = self.config.get("mode", "factory")
+            prev_gear = self.last_gear
+            self.ensure_tachometer()
+            self._apply_gear_hw(3, pause_thermal_engine=True)
+            return {"prev_mode": prev_mode, "prev_gear": prev_gear, "boost_depth": self._boost_depth}
+
+    def release_turbo_boost(self) -> Dict[str, Any]:
+        """Restaura o modo/marcha anteriores da ventoinha ao encerrar o boost temporário."""
+        with self._lock:
+            if self._boost_depth > 0:
+                self._boost_depth -= 1
+            if self._boost_depth > 0:
+                return self.get_status()
+            mode = self.config.get("mode", "factory")
+            try:
+                if mode == "factory":
+                    # Devolve controle ao thermal_engine de fábrica
+                    self.ssh.run_shell("killall -CONT thermal_engine 2>/dev/null || true", timeout=8.0)
+                elif mode == "manual":
+                    target = int(self.config.get("manual_gear", 3))
+                    if self.emergency_override and target < 3:
+                        target = 3
+                    self._apply_gear_hw(target, pause_thermal_engine=True)
+                elif mode == "curve":
+                    if self.last_peak_temp is not None:
+                        target = self._compute_curve_gear(self.last_peak_temp, self._boost_prev_gear)
+                    else:
+                        target = self._boost_prev_gear
+                    self._apply_gear_hw(target, pause_thermal_engine=True)
+            except Exception as exc:
+                logger.warning("Falha ao restaurar estado da ventoinha pós-boost: %s", exc)
+            return self.get_status()
 
     def restore_thermal_engine_on_shutdown(self) -> None:
         """Retoma `thermal_engine` no encerramento do servidor para nunca deixar a ventoinha congelada sem watchdog."""
@@ -287,6 +328,15 @@ class FanService:
             self.last_peak_temp = peak_t
             self.last_peak_sensor = peak_k
 
+            if self._boost_depth > 0:
+                # Mantém TURBO travado enquanto o Speedtest estiver ativo
+                if self.last_gear != 3:
+                    try:
+                        self._apply_gear_hw(3, pause_thermal_engine=True)
+                    except Exception as exc:
+                        logger.debug("Falha ao manter TURBO durante boost: %s", exc)
+                return self.get_status()
+
             if self.config["mode"] == "curve" and peak_t is not None:
                 self.emergency_override = False
                 desired = self._compute_curve_gear(peak_t, self.last_gear)
@@ -326,5 +376,6 @@ class FanService:
                 "peak_sensor": self.last_peak_sensor,
                 "boot_reapply": bool(self.config.get("boot_reapply", False)),
                 "emergency_override": self.emergency_override,
+                "boost_active": self._boost_depth > 0,
                 "config": dict(self.config),
             }

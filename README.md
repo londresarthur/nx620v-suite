@@ -13,6 +13,10 @@ O firmware original (BBA 3.0) esconde ou limita boa parte do que o hardware entr
 - **Privacidade e bloqueio de atualizações automáticas**: desativa em um clique TR-069/CWMP (`DEV2_MANAGEMENT_SERVER`), checagem e upgrade forçado (`FW_CHECK`, `FW_AUTO_UPGRADE`, `FW_FORCE_UPGRADE`), `DEV2_BULKDATA` e pausa (`SIGSTOP`) os daemons `cwmp`, `obuspa`, `cloud-brd`, `cloud_client`, `cloud_https` e `qoeStatisticsHandler` — salvando snapshot local para reverter tudo com um botão ao lado.
 - **Acesso root e menu completo de engenharia**: terminal root embutido (`xterm.js` + Paramiko, BusyBox `ash` sem PTY), governor de CPU (`500–2000 MHz`), switch Realtek RTL8367S, HWNAT offload, chaveamento de antena interna/externa (`/proc/tp_lte_ant_switch`), sessões PDN/RRC, captura `.pcap` (`tcpdump`), e **autocompletar exaustivo** cobrindo todos os 300+ comandos `AT+CLAC` + `ql_ril_service` + `atcid`, todos os 44 comandos `mipc_wan_cli`, todos os 74 comandos `mobile_cli`, `ubus`, `iwpriv`, `hwnat`, `ethtool`, `tc`, `iptables`, `nvram_test` e `shell` SoC/root (incluindo comandos destrutivos/NVRAM marcados com `[PERIGO]`).
 - **Mapa Anatel Licenciamento**: sincronização local em SQLite das ERBs oficiais por UF ou Brasil inteiro (usando o dataset publicado pelo projeto `amorim/efira`), filtros por operadora/tecnologia/banda/Massive MIMO e estimativa da estação servidora.
+- **Speedtest integrado (aba dedicada com 2 blocos + histórico SQLite)**:
+  - **WAN — Modem Quectel (Ookla Speedtest CLI `aarch64` em `/data/nx620v/`)**: instala sob demanda (SHA-256 verificado + aceite explícito EULA/GDPR + `cacert.pem`, fora do Git) e roda direto dentro do NX620v preso à interface celular ativa (`ccmni*`), eliminando gargalos de Wi-Fi/PC, com streaming ao vivo, autocomplete de servidores próximos + catálogo CSV completo, link oficial `speedtest.net/result/...` e snapshot RF correlacionado.
+  - **LAN — Wi-Fi (`nx_speedd` em RAM `PC ↔ NX620v`)**: rajada TCP multi-fluxo com curva ao vivo, seletor `5 GHz (rai0)` / `2.4 GHz (ra0)`, TX/RX PER, B/MPDU e MCS/RSSI.
+  - **Boost automático**: trava CPU em **2,0 GHz (`performance`)** e ventoinha em **TURBO (100%)** durante qualquer teste WAN ou LAN, restaurando o estado anterior ao finalizar ou cancelar, com histórico persistente e exportação CSV/JSON.
 - **Gestão de eSIM (eUICC removível)**: leitura de EID, memória livre e lista de perfis, troca de perfil ativo, edição de apelido e exclusão de perfis desativados direto via `AT+CCHO`/`AT+CGLA`, além de download de perfis (código de ativação ou QR) e envio de avisos à operadora via ponte local com o `lpac` (requer cartão eUICC removível na bandeja do SIM; detalhes em [`docs/explanation/gestao-esim-euicc.md`](docs/explanation/gestao-esim-euicc.md)).
 
 > **Aviso importante sobre Wi-Fi 160 MHz e posicionamento físico do modem (em desenvolvimento):**
@@ -84,6 +88,8 @@ python cli/nx620v_suite.py unlock --rat 5g
 python cli/nx620v_suite.py wifi-160 --channel 36
 python cli/nx620v_suite.py wifi-160 --status
 python cli/nx620v_suite.py wifi-speedtest --secs 5
+python cli/nx620v_suite.py wan-speedtest --install --accept-license
+python cli/nx620v_suite.py wan-speedtest --accept-license
 python cli/nx620v_suite.py wifi-diag --lan-speedtest
 ```
 

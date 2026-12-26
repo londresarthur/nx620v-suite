@@ -55,6 +55,12 @@ O servidor FastAPI (`web/run.py`) escuta por padrão em `http://127.0.0.1:8620` 
 | `POST /api/wifi/guard-160` | Liga ou desliga o watchdog de auto-reenforço 160 MHz (`enabled`, `channel`, reaplicando `T4` + `BASE 2` após reboot). |
 | `POST /api/wifi/diagnostic` | Coleta pacote JSON sanitizado (100% somente leitura, senhas/PSK sempre mascaradas) com EEPROM RF, `.dat`, `devinfo`, `RDMode`, `SiteSurvey`, `mibinfo`, `stat` pré/pós, `stainfo`, `amsduinfo`, `bainfo`, `wtbl`, `dmesg` filtrado e `auto_hints` (`use_lan_speedtest`, `load_secs` 0–15, `include_survey`, `redact_ssid`, `redact_mac`, `load_url`, `client_note`). |
 | `POST /api/wifi/speedtest` | Executa Speedtest LAN direto (`PC <-> NX620v`) subindo `nx_speedd` sob demanda em `/var/tmp` (vinculado apenas ao IP da LAN, encerrado ao final), retornando Ping (ms), Download/Upload (Mbps), deltas `TX/RX PER`, `bytes_per_mpdu`, `cpu_busy_pct` e `sta_clients` (`duration_secs` 2–15, `streams` 1–8, `mode`: `both`/`dl`/`ul`, `iface`). |
+| `GET /api/speedtest/status` / `POST /api/speedtest/eula` | Estado do Ookla Speedtest CLI em `/data/nx620v/`, espaço livre em `/data`, interface WAN (`ccmni*`), aceite explícito de EULA/GDPR e execução ativa. |
+| `POST /api/speedtest/install` / `DELETE /api/speedtest/install` | Baixa o binário oficial Ookla Linux `aarch64` (SHA-256 verificado) + `cacert.pem` e grava 1× em `/data/nx620v/` (persistente a reboots), ou remove do roteador. |
+| `GET /api/speedtest/servers` / `POST /api/speedtest/servers/sync` | Lista servidores Ookla mais próximos ao vivo (`--servers`) e busca no catálogo CSV completo (`speedtest-servers.csv`, ~15 mil servidores) com autocomplete. |
+| `POST /api/speedtest/wan/start` / `POST /api/speedtest/lan/start` / `POST /api/speedtest/cancel` | Inicia teste WAN (Ookla direto na interface `ccmni*` do modem Quectel) ou LAN (`nx_speedd`), travando CPU em `performance` (2,0 GHz) + Fan em `TURBO` (100%) e restaurando ambos ao finalizar ou cancelar. |
+| `GET /api/speedtest/stream` | Stream SSE (`text/event-stream`) em tempo real de progresso, curva DL/UL e resultado final (suporta `?pin=`). |
+| `GET /api/speedtest/history` / `PATCH /api/speedtest/history/{id}` / `DELETE /api/speedtest/history` / `GET /api/speedtest/history/export` | Histórico unificado WAN/LAN em SQLite (com snapshot RF/Wi-Fi e nota editável) e exportação CSV/JSON. |
 | `GET /api/fan/status` / `POST /api/fan/config` | Estado atual e troca de modo (`manual` 0–3, `curve` com histerese, `factory`). |
 
 ## Suítes de Sistema, Rede, Hardware, Comms e Engenharia

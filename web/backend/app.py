@@ -17,6 +17,7 @@ import json
 import logging
 import math
 import mimetypes
+import queue
 import re
 import time
 
@@ -33,7 +34,7 @@ from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Set
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -119,6 +120,12 @@ class RuntimeState:
 
 
 state = RuntimeState()
+speedtest_mgr = speedtest_service.SpeedtestRunManager(
+    ssh_bridge=ssh_bridge,
+    fan_svc=fan_svc,
+    db=db,
+    get_telemetry_fn=lambda: state.last_telemetry,
+)
 
 
 def _on_ubus_event(topic: str, raw_line: str) -> None:
@@ -354,11 +361,11 @@ async def _telemetry_loop() -> None:
                 estimate_towers = bool(vis_tabs & {"live", "anatel"})
             else:
                 interval = max(2.0, min(15.0, state.poll_interval))
-                want_cell = recording_on or bool(vis_tabs & {"live", "starlink", "radio", "anatel"})
+                want_cell = recording_on or bool(vis_tabs & {"live", "starlink", "radio", "anatel", "speedtest"})
                 include_at = (not esim_svc.busy) and want_cell and (
                     (modem_svc._last_at_ts == 0.0) or ((now - modem_svc._last_at_ts) >= 15.0)
                 )
-                include_ca = include_at and (recording_on or ("live" in vis_tabs))
+                include_ca = include_at and (recording_on or bool(vis_tabs & {"live", "speedtest"}))
                 include_bands = (not esim_svc.busy) and ("radio" in vis_tabs) and (
                     (not modem_svc.has_cached_bands()) or ((now - modem_svc._last_bands_ts) >= 60.0)
                 )
@@ -383,11 +390,11 @@ async def _telemetry_loop() -> None:
                 else:
                     extra_scope = "none"
 
-                # Wi-Fi `iwpriv stat` no máximo a cada 10s e apenas em Visão Geral / Wi-Fi / cooler ativo
-                include_wifi = bool(vis_tabs & {"live", "wifi"} or fan_active) and (
+                # Wi-Fi `iwpriv stat` no máximo a cada 10s e apenas em Visão Geral / Wi-Fi / Speedtest / cooler ativo
+                include_wifi = bool(vis_tabs & {"live", "wifi", "speedtest"} or fan_active) and (
                     (modem_svc._last_wifi_ts == 0.0) or ((now - modem_svc._last_wifi_ts) >= 10.0)
                 )
-                include_thermals = bool(vis_tabs & {"live", "hardware", "wifi"}) or recording_on or fan_active
+                include_thermals = bool(vis_tabs & {"live", "hardware", "wifi", "speedtest"}) or recording_on or fan_active
                 include_throttling = has_visible_ui and (
                     (modem_svc._last_throt_ts == 0.0) or ((now - modem_svc._last_throt_ts) >= 10.0)
                 )
@@ -481,6 +488,10 @@ async def lifespan(_: FastAPI):
             except asyncio.CancelledError:
                 pass
         ubus_listener.stop()
+        try:
+            await asyncio.to_thread(speedtest_mgr.cancel)
+        except Exception:
+            pass
         # Devolve o controle térmico ao thermal_engine antes de fechar o SSH (evita cooler travado)
         try:
             await asyncio.to_thread(fan_svc.restore_thermal_engine_on_shutdown)
@@ -743,6 +754,25 @@ class WifiSpeedtestReq(BaseModel):
     streams: int = 4
     mode: str = "both"  # both | dl | ul
     iface: str = "rai0"
+    note: str = ""
+
+
+class SpeedtestEulaReq(BaseModel):
+    accepted: bool = True
+
+
+class SpeedtestInstallReq(BaseModel):
+    force: bool = False
+
+
+class SpeedtestWanStartReq(BaseModel):
+    server_id: Optional[int] = None
+    iface: str = ""
+    note: str = ""
+
+
+class SpeedtestNoteReq(BaseModel):
+    note: str = ""
 
 
 class CpuGovReq(BaseModel):
@@ -1268,11 +1298,188 @@ async def wifi_lan_speedtest(req: WifiSpeedtestReq):
                 streams=req.streams,
                 mode=req.mode,
                 iface=req.iface,
+                fan_svc=fan_svc,
+                use_boost=True,
             )
 
         return await asyncio.to_thread(_exec)
     except ValueError as e:
         raise HTTPException(400, str(e))
+
+
+# --- Speedtest Unificado (WAN Quectel / Ookla CLI + LAN Wi-Fi / nx_speedd + Histórico SQLite) ---
+
+@app.get("/api/speedtest/status", dependencies=[Depends(check_pin)])
+async def speedtest_status():
+    eula_ok = db.get_settings().get("ookla_eula_accepted") == "1"
+    st = await asyncio.to_thread(speedtest_service.get_ookla_status, ssh_bridge, eula_ok)
+    st["active"] = speedtest_mgr.get_active_state()
+    st["running"] = speedtest_mgr.is_running()
+    return st
+
+
+@app.post("/api/speedtest/eula", dependencies=[Depends(check_pin)])
+async def speedtest_set_eula(req: SpeedtestEulaReq):
+    db.set_settings({"ookla_eula_accepted": "1" if req.accepted else "0"})
+    return {"ok": True, "eula_accepted": bool(req.accepted)}
+
+
+@app.post("/api/speedtest/install", dependencies=[Depends(check_pin)])
+async def speedtest_install(req: SpeedtestInstallReq):
+    try:
+        st = await asyncio.to_thread(speedtest_service.install_ookla_on_router, ssh_bridge, req.force)
+        st["eula_accepted"] = db.get_settings().get("ookla_eula_accepted") == "1"
+        return st
+    except speedtest_service.SpeedtestError as exc:
+        raise HTTPException(502, str(exc))
+
+
+@app.delete("/api/speedtest/install", dependencies=[Depends(check_pin)])
+async def speedtest_uninstall():
+    if speedtest_mgr.is_running():
+        raise HTTPException(409, "Cancele o teste em andamento antes de remover o binário.")
+    return await asyncio.to_thread(speedtest_service.remove_ookla_from_router, ssh_bridge)
+
+
+@app.get("/api/speedtest/servers", dependencies=[Depends(check_pin)])
+async def speedtest_servers(
+    q: str = Query(default=""),
+    refresh: bool = Query(default=False),
+    limit: int = Query(default=40, ge=5, le=100),
+):
+    return await asyncio.to_thread(speedtest_service.search_ookla_servers, ssh_bridge, q, refresh, limit)
+
+
+@app.post("/api/speedtest/servers/sync", dependencies=[Depends(check_pin)])
+async def speedtest_servers_sync(req: SpeedtestInstallReq):
+    try:
+        return await asyncio.to_thread(speedtest_service.sync_servers_csv, req.force)
+    except Exception as exc:
+        raise HTTPException(502, f"Falha ao sincronizar catálogo de servidores: {exc}")
+
+
+@app.post("/api/speedtest/wan/start", dependencies=[Depends(check_pin)])
+async def speedtest_wan_start(req: SpeedtestWanStartReq):
+    try:
+        return speedtest_mgr.start_wan(server_id=req.server_id, iface=req.iface, note=req.note)
+    except speedtest_service.SpeedtestError as exc:
+        msg = str(exc)
+        code = 409 if "em execução" in msg else 400
+        raise HTTPException(code, msg)
+
+
+@app.post("/api/speedtest/lan/start", dependencies=[Depends(check_pin)])
+async def speedtest_lan_start(req: WifiSpeedtestReq):
+    try:
+        return speedtest_mgr.start_lan(
+            duration_secs=req.duration_secs,
+            streams=req.streams,
+            mode=req.mode,
+            iface=req.iface,
+            note=req.note,
+        )
+    except speedtest_service.SpeedtestError as exc:
+        msg = str(exc)
+        code = 409 if "em execução" in msg else 400
+        raise HTTPException(code, msg)
+
+
+@app.post("/api/speedtest/cancel", dependencies=[Depends(check_pin)])
+async def speedtest_cancel():
+    return await asyncio.to_thread(speedtest_mgr.cancel)
+
+
+@app.get("/api/speedtest/stream", dependencies=[Depends(check_pin)])
+async def speedtest_stream(request: Request):
+    sub_q = speedtest_mgr.subscribe()
+
+    async def _gen():
+        try:
+            yield ": connected\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    ev = await asyncio.to_thread(sub_q.get, True, 0.5)
+                    yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                except queue.Empty:
+                    yield ": keepalive\n\n"
+        finally:
+            speedtest_mgr.unsubscribe(sub_q)
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/api/speedtest/history", dependencies=[Depends(check_pin)])
+async def speedtest_history(
+    kind: Optional[str] = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+):
+    runs = await asyncio.to_thread(db.list_speedtest_runs, kind, limit)
+    return {"runs": runs}
+
+
+@app.patch("/api/speedtest/history/{run_id}", dependencies=[Depends(check_pin)])
+async def speedtest_update_note(run_id: int, req: SpeedtestNoteReq):
+    ok = await asyncio.to_thread(db.update_speedtest_note, run_id, req.note)
+    if not ok:
+        raise HTTPException(404, "Registro não encontrado.")
+    return {"ok": True}
+
+
+@app.delete("/api/speedtest/history/{run_id}", dependencies=[Depends(check_pin)])
+async def speedtest_delete_run(run_id: int):
+    ok = await asyncio.to_thread(db.delete_speedtest_run, run_id)
+    if not ok:
+        raise HTTPException(404, "Registro não encontrado.")
+    return {"ok": True}
+
+
+@app.delete("/api/speedtest/history", dependencies=[Depends(check_pin)])
+async def speedtest_clear_history(kind: Optional[str] = Query(default=None)):
+    deleted = await asyncio.to_thread(db.clear_speedtest_runs, kind)
+    return {"ok": True, "deleted": deleted}
+
+
+@app.get("/api/speedtest/history/export", dependencies=[Depends(check_pin)])
+async def speedtest_export_history(
+    fmt: str = Query(default="csv", alias="format"),
+    kind: Optional[str] = Query(default=None),
+):
+    runs = await asyncio.to_thread(db.list_speedtest_runs, kind, 500)
+    clean_fmt = (fmt or "csv").strip().lower()
+    if clean_fmt == "json":
+        body = json.dumps({"exported_at": time.time(), "runs": runs}, ensure_ascii=False, indent=2)
+        return Response(
+            content=body.encode("utf-8"),
+            media_type="application/json",
+            headers={"Content-Disposition": 'attachment; filename="nx620v_speedtest_history.json"'},
+        )
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "id", "timestamp_iso", "kind", "dl_mbps", "ul_mbps", "ping_ms", "jitter_ms",
+        "packet_loss_pct", "dl_latency_iqm_ms", "ul_latency_iqm_ms", "iface",
+        "server_id", "server_name", "server_location", "isp", "rf_summary", "note", "result_url",
+    ])
+    for r in runs:
+        iso_t = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(r.get("ts") or 0)))
+        writer.writerow([
+            r.get("id"), iso_t, r.get("kind"), r.get("dl_mbps"), r.get("ul_mbps"),
+            r.get("ping_ms"), r.get("jitter_ms"), r.get("packet_loss"),
+            r.get("dl_latency_ms"), r.get("ul_latency_ms"), r.get("iface"),
+            r.get("server_id"), r.get("server_name"), r.get("server_location"),
+            r.get("isp"), r.get("rf_summary"), r.get("note"), r.get("result_url"),
+        ])
+    return Response(
+        content=buf.getvalue().encode("utf-8-sig"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="nx620v_speedtest_history.csv"'},
+    )
 
 
 # --- Hardware, LEDs, Mobiledog, Rede, Captura .pcap ---

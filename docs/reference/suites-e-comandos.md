@@ -88,3 +88,5 @@ Parâmetros `iwpriv set` verificados em `ap_cfg.c` do driver `mt_wifi`:
 | `at "<COMANDO>"` | Envia comando AT bruto |
 | `calc <canal>` | Converte EARFCN / NR-ARFCN para banda e MHz (offline) |
 | `enable-ssh [--lifetime 7200] [--restart]` | Habilita/renova Dropbear via `/superadmin` |
+| `wifi-speedtest [--secs 5] [--streams 4] [--mode both\|dl\|ul] [--iface rai0\|ra0]` | Speedtest LAN (`PC <-> NX620v`) via `nx_speedd` em RAM com boost CPU 2 GHz + Fan TURBO |
+| `wan-speedtest [--install] [--servers] [--server-id ID] [--accept-license] [--json]` | Speedtest WAN (Ookla CLI `aarch64` em `/data/nx620v/`) direto na interface Quectel `ccmni*` com boost CPU 2 GHz + Fan TURBO |

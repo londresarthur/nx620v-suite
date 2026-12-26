@@ -1,5 +1,6 @@
 export type NavTab =
   | 'live'
+  | 'speedtest'
   | 'starlink'
   | 'wifi'
   | 'anatel'
@@ -432,4 +433,76 @@ export interface EsimInfo {
   aid: string;
   profiles: EsimProfile[];
   count: number;
+}
+
+export interface OoklaServerItem {
+  id: number;
+  name: string;
+  location: string;
+  country: string;
+  cc?: string;
+  host?: string;
+  source?: 'nearby' | 'catalog';
+}
+
+export interface SpeedtestCurvePoint {
+  mbps: number;
+  instant_mbps?: number;
+  elapsed_ms: number;
+  progress?: number;
+  latency_iqm?: number | null;
+}
+
+export interface SpeedtestRunRecord {
+  id: number;
+  ts: number;
+  kind: 'wan' | 'lan';
+  dl_mbps: number | null;
+  ul_mbps: number | null;
+  ping_ms: number | null;
+  jitter_ms: number | null;
+  packet_loss: number | null;
+  dl_latency_ms: number | null;
+  ul_latency_ms: number | null;
+  iface: string;
+  server_id: number | null;
+  server_name: string;
+  server_location: string;
+  isp: string;
+  result_url: string;
+  note: string;
+  rf_summary: string;
+  result: Record<string, any>;
+}
+
+export interface SpeedtestActiveState {
+  run_id: string;
+  kind: 'wan' | 'lan';
+  status: 'running' | 'done' | 'error' | 'cancelled';
+  phase: string;
+  started_at: number;
+  note: string;
+  meta: Record<string, any>;
+  ping?: { latency_ms?: number; jitter_ms?: number; progress?: number } | null;
+  dl_curve: SpeedtestCurvePoint[];
+  ul_curve: SpeedtestCurvePoint[];
+  saved_run?: SpeedtestRunRecord | null;
+  error?: string;
+}
+
+export interface SpeedtestStatusData {
+  version: string;
+  installed: boolean;
+  binary_ok: boolean;
+  ca_ok: boolean;
+  remote_path: string;
+  ca_path: string;
+  eula_accepted: boolean;
+  local_cached: boolean;
+  data_free_mb: number | null;
+  wan_iface: string;
+  router_reachable: boolean;
+  csv_catalog_count: number;
+  running: boolean;
+  active: SpeedtestActiveState | null;
 }

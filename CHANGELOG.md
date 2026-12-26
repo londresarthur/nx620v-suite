@@ -4,6 +4,26 @@ Registro de todas as alterações relevantes do projeto **nx620v-suite**, organi
 
 ---
 
+## 2026-12-26 — Aba Speedtest unificada (WAN Quectel via Ookla CLI em `/data/nx620v/` + LAN Wi-Fi em tempo real)
+
+### Adicionado (`web/backend/speedtest_service.py`, `app.py`, `db.py`, `fan_service.py`, `web/frontend/`, `cli/nx620v_suite.py`)
+- **Speedtest WAN direto no modem Quectel (`Ookla Speedtest CLI 1.2.0 aarch64`):**
+  - Provisionamento 1× sob demanda (fora do Git, respeitando GPL-3.0 da suíte e EULA/GDPR proprietária da Ookla): baixa o tarball oficial Linux `aarch64` no PC com validação SHA-256 fixa (`ookla-speedtest-1.2.0-linux-aarch64.tgz` e binário extraído), empacota `cacert.pem` (o firmware BBA 3.0 não inclui `/etc/ssl/certs` nem `curl`/`wget`) e grava em `/data/nx620v/` via stream SSH (`openssl base64 -d`) + conferência `md5sum`, persistindo entre reboots na partição UBIFS `/data`.
+  - Execução nativa no NX620v presa à interface celular ativa (`ccmni*`, detectada via `/proc/net/route`) em sessão SSH dedicada (`--format=jsonl --progress=yes --progress-update-interval=250 --ca-certificate=/data/nx620v/cacert.pem`), eliminando gargalos de Wi-Fi/Ethernet/PC e retornando Ping (idle + sob carga DL/UL), Jitter, Packet Loss, link oficial `speedtest.net/result/...` e snapshot RF correlacionado (RAT, bandas/CA, PCI, ARFCN, RSRP, RSRQ, SINR, CPU%, pico térmico e RPM).
+  - **Autocomplete de servidores Ookla:** combina a consulta ao vivo dos servidores mais próximos (`--servers --format=json`) com busca no catálogo CSV completo (`speedtest-servers.csv`, ~15,4 mil servidores em cache local `web/data/ookla/`), priorizando ID exato, servidores próximos e Brasil (`BR`).
+- **Boost automático CPU 2,0 GHz + Ventoinha TURBO com restauração garantida (`speedtest_service.py`, `fan_service.py`):**
+  - `performance_boost_guard()` trava todos os núcleos da CPU em `performance` (`2,0 GHz`) e aciona `fan_svc.acquire_turbo_boost()` (marcha `3 / TURBO 100%`, impedindo que o loop térmico de fundo sobrescreva a marcha) durante qualquer teste WAN ou LAN.
+  - Em `finally` (sucesso, erro ou cancelamento imediato), restaura o governor anterior da CPU e o modo/marcha anteriores da ventoinha (`factory` / `manual` / `curve`).
+- **Nova aba dedicada `Speedtest` (`SpeedtestPage.tsx`, `App.tsx`, `AppShell.tsx`, `WifiPage.tsx`, `pt.ts`, `en.ts`):**
+  - **Bloco 1 (WAN — Quectel / Ookla CLI):** painel de instalação/remoção em `/data/nx620v/`, aceite explícito de EULA/GDPR, seletor de servidor com autocomplete, curva DL/UL ao vivo em Chart.js via SSE (`/api/speedtest/stream`), métricas detalhadas e snapshot RF.
+  - **Bloco 2 (LAN — Wi-Fi / `nx_speedd`):** promovido do modal de `WifiPage.tsx` para o 2º bloco com o mesmo streaming ao vivo em Chart.js (amostragem de bytes a cada 250 ms nos workers TCP), seletor de interface (`5 GHz rai0` / `2.4 GHz ra0`), boost CPU/Fan, métricas TX/RX PER, B/MPDU e `stainfo`. O botão na aba Wi-Fi agora funciona como atalho direto para a aba Speedtest (preservando o uso interno pelo Diagnóstico Wi-Fi v2).
+  - **Bloco 3 (Histórico unificado em SQLite):** tabela `speedtest_runs` em `db.py` gravando automaticamente todos os testes WAN e LAN com snapshot RF/Wi-Fi, nota editável por teste, filtro `Todos / WAN / LAN`, link Ookla e exportação **CSV / JSON**.
+- **CLI (`cli/nx620v_suite.py`) e documentação:**
+  - Novo subcomando `wan-speedtest` (`--install`, `--reinstall`, `--uninstall`, `--servers`, `--server-id`, `--iface`, `--accept-license`, `--json`) com suporte standalone puro em `speedtest_service.py` (sem dependências externas).
+  - Documentados os novos endpoints em `docs/reference/api-http-endpoints.md`, o subcomando em `docs/reference/suites-e-comandos.md` e o resumo em `README.md`.
+
+---
+
 ## 2026-12-26 — Correção do estado ON/OFF do Wi-Fi no painel (fallback SSH, `IFF_UP` e sem falso `ON`/`UP`)
 
 ### Corrigido (`web/backend/wifi_service.py`, `modem_service.py`, `tplink_api.py`, `app.py`, `web/frontend/`)
