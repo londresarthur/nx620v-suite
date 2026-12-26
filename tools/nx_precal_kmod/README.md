@@ -8,12 +8,14 @@ Ferramenta de engenharia de bancada (Nível 2) para gerar, capturar em cache loc
 3. **Validação estrita de chip e ABI:**
    - O módulo aborta se `pAd->ChipID != 0x7915`.
    - `build_kmod.py` extrai dinamicamente `vermagic`, layout de `struct module` (`.gnu.linkonce.this_module`) e todos os CRCs de `__versions` diretamente do `/lib/modules/$(uname -r)/mt_wifi.ko` da **unidade alvo** e verifica o ELF gerado (`ET_REL`, `EM_AARCH64`, `.plt`/`.init.plt` `SHT_NOBITS`, zero relocações GOT/PLT, match 100% de CRCs) antes de aceitar o `.ko`.
-   - Qualquer divergência de `vermagic`, CRC ou endereço da máscara de bypass na DLM (`0x002456ac`) aborta de forma *fail-safe* antes de tocar no rádio.
+   - Qualquer divergência de `vermagic`, CRC, digest de `mt_wifi.ko`, build date da N9 (`20231012183104`) ou qualquer uma das **6 palavras** da tabela de máscaras na DLM (`0x00245698..0x002456AC`) aborta de forma *fail-safe* antes de tocar no rádio.
+4. **Endurecimento de runtime (v2.0):** buffers de resposta MCU estritamente em `.bss` estático (jamais na stack), drenagem de 3 s em caso de `FWCmdTimeout` antes de retorno/`rmmod`, contador atômico de callbacks em voo (`g_cap_inflight`) no `prek_capture` e bloqueio explícito contra leitura direta de registradores `WF_MIB` clear-on-read (`0x820EDxxx`/`0x820FDxxx`).
 
 ## Arquivos
 - `build_kmod.py` — Construtor portátil zero-SDK via `zig cc --target=aarch64-freestanding-none` + `zig ld.lld -r` + verificador ELF/ABI (`--ref-ko`, `--abi-json`, `--dump-abi`, `--verify-only`).
 - `nx_precal_probe.c` — Estágio 1: sonda 100% somente leitura (valida `ChipID=0x7915`, `pAd`, `EEPROMImage` e `hdev_ctrl`).
 - `nx_precal_bridge.c` — Estágio 2/3: ponte MCU em RAM (`ping_temp`, `ping_extcmd`, `inspect_ts`, `prek_capture`, `upload_dpd`).
+- `nx_rf_snapshot.c` / `rf_snapshot.py` — Módulo one-shot 100% somente-leitura para snapshot em lote (`< 100 ms`) de registradores `WF_PHY`/`WF_TMAC`/`WF_RMAC`/`WF_ETBF`/N9/RFIC `MT7975` + `EEPROMImage[0..0x0E00]` para `/tmp/rf_snap_out.bin`.
 - `precal_manager.py` — Orquestrador Python usado pelos subcomandos `wifi-precal` da CLI (`cli/nx620v_suite.py`), com cache local por unidade em `data/precal/<mac_slug>_mt7915_5g.bin` + `.meta.json`.
 
 ## Uso rápido pela CLI

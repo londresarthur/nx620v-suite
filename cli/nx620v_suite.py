@@ -318,6 +318,9 @@ def cmd_wifi_160(
                 '[ -f /tmp/nx620v_160_t4_primed ] && echo "T4_PRIMED=1" || echo "T4_PRIMED=0"',
                 '[ -f /tmp/nx620v_160_t4_primed_cen50 ] && echo "T4_PRIMED_CEN50=1" || echo "T4_PRIMED_CEN50=0"',
                 '[ -f /tmp/nx620v_160_t4_primed_cen114 ] && echo "T4_PRIMED_CEN114=1" || echo "T4_PRIMED_CEN114=0"',
+                '[ -f /tmp/nx620v_160_e0_primed_cen50 ] && echo "E0_PRIMED_CEN50=1" || echo "E0_PRIMED_CEN50=0"',
+                '[ -f /tmp/nx620v_160_e0_primed_cen114 ] && echo "E0_PRIMED_CEN114=1" || echo "E0_PRIMED_CEN114=0"',
+                "/usr/sbin/iwpriv rai0 mac 002456ac",
                 'grep -E "^(Channel|VHT_BW|TxPower|HT_TxStream|DisableCalFree|ETxBfEnCond|ITxBfEn|SKUenable)=" /var/Wireless/RT2860AP/mt7915.dbdc.b1.dat',
                 "/usr/sbin/iwpriv rai0 e2p 52",
                 "/usr/sbin/iwpriv rai0 e2p 190",
@@ -337,7 +340,9 @@ trap '' HUP
 PATH=/usr/sbin:/sbin:/usr/bin:/bin
 export PATH
 if mount | grep -q "tmpfs on /var/run/misc/misc_ro"; then umount /var/run/misc/misc_ro 2>/dev/null || true; fi
-rm -rf /tmp/nx620v_misc_ro_orig /tmp/nx620v_160_t4_primed /tmp/nx620v_160_t4_primed_cen50 /tmp/nx620v_160_t4_primed_cen114 /tmp/nx620v_b1.dat.base /tmp/nx620v_160.status
+rm -rf /tmp/nx620v_misc_ro_orig /tmp/nx620v_160_t4_primed /tmp/nx620v_160_t4_primed_cen50 /tmp/nx620v_160_t4_primed_cen114 /tmp/nx620v_160_e0_primed_cen50 /tmp/nx620v_160_e0_primed_cen114 /tmp/nx_precal_bridge.ko /tmp/nx_dpd_identity.bin /tmp/nx620v_b1.dat.base /tmp/nx620v_160.status
+DLM0=$(/usr/sbin/iwpriv rai0 mac 00245698 2>/dev/null | awk -F: '{gsub(/[^0-9A-Fa-f]/,"",$NF); print tolower($NF)}' | tail -n 1)
+if [ "$DLM0" = "00000302" ]; then /usr/sbin/iwpriv rai0 mac 002456ac=00000020 >/dev/null 2>&1 || true; fi
 DAT_FILE="/var/Wireless/RT2860AP/mt7915.dbdc.b1.dat"
 sed -i 's/^VHT_BW=.*/VHT_BW=1;1;1;1;1;1;1/' "$DAT_FILE" 2>/dev/null || true
 sed -i 's/^HT_TxStream=.*/HT_TxStream=4/' "$DAT_FILE" 2>/dev/null || true

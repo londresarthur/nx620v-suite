@@ -179,6 +179,8 @@ const en = {
     saveRadio: 'Save',
     savingRadio: 'Saving…',
     calibrating160: 'Calibrating 160 MHz…',
+    positioning160Notice:
+      '160 MHz notice (work in progress): Channel 36 (cen50) is recommended. Avoid placing the client right next to the router (keep ≥ 80 cm to prevent 1024-QAM RX saturation) — in 2×2 160 MHz, physical router and client antenna orientation directly affects MCS10/11 PER.',
     iwprivTitle: 'Live Driver Tweaks (iwpriv set)',
     iface: 'Interface',
     param: 'Parameter',
@@ -196,10 +198,10 @@ const en = {
     diagBtn: 'Wi-Fi Diagnostic (.json)',
     diagTitle: 'Export 5 GHz / 160 MHz Wi-Fi Diagnostic',
     diagPrivacyInfo:
-      '100% read-only RAM collection (RF EEPROM, T4 calibration, 5 GHz spectrum, clients/MCS/RSSI, PER, WTBL, A-MSDU, and driver logs). All Wi-Fi passwords (PSK) are always stripped automatically.',
+      '100% read-only RAM collection (RF EEPROM, E0/T4 status, N9/TPC/ETBF registers, per-core CPU, 5 GHz spectrum, multi-sample MCS timeline, dual-sided RSSI, PER, WTBL, A-MSDU, and driver logs). All Wi-Fi passwords (PSK) are always stripped automatically.',
     diagModeLabel: 'Capture mode',
-    diagModeLan5: 'Built-in LAN Speedtest — 5 s (automatic, recommended)',
-    diagModeLan10: 'Built-in LAN Speedtest — 10 s (automatic)',
+    diagModeLan5: 'Built-in LAN Speedtest — 5 s (8 TCP streams)',
+    diagModeLan10: 'Built-in LAN Speedtest — 10 s (8 TCP streams, recommended)',
     diagModeInstant: 'Instant snapshot (~6 s, idle)',
     diagModeLoad5: 'External manual Speedtest — 5 s (start your test now)',
     diagModeLoad10: 'External manual Speedtest — 10 s (start your test now)',

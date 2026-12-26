@@ -203,9 +203,13 @@ class RG500LModem:
                     "-o", f"UserKnownHostsFile={null_dev}",
                 ]
 
+            bind_addr = os.environ.get("NX620V_SSH_BIND_ADDR", "").strip()
+            bind_opts = ["-b", bind_addr] if bind_addr else []
+
             cmd = [
                 "ssh",
                 "-4",
+                *bind_opts,
                 "-T",
                 "-p",
                 str(self.ssh_port),

@@ -181,6 +181,8 @@ const pt: TranslationSchema = {
     saveRadio: 'Salvar',
     savingRadio: 'Salvando…',
     calibrating160: 'Calibrando 160 MHz…',
+    positioning160Notice:
+      'Aviso 160 MHz (em refinamento): recomenda-se Canal 36 (bloco cen50). Evite deixar o cliente colado no roteador (mantenha ≥ 80 cm para não saturar o RX em 1024-QAM) — em 160 MHz 2×2, a orientação física do modem e da tampa/antena do cliente influencia diretamente o PER em MCS10/11.',
     iwprivTitle: 'Ajustes Live (iwpriv set)',
     iface: 'Interface',
     param: 'Parâmetro',
@@ -198,10 +200,10 @@ const pt: TranslationSchema = {
     diagBtn: 'Diagnóstico Wi-Fi (.json)',
     diagTitle: 'Exportar Diagnóstico Wi-Fi 5 GHz / 160 MHz',
     diagPrivacyInfo:
-      'Coleta 100% somente leitura em RAM (EEPROM RF, calibração T4, espectro 5 GHz, clientes/MCS/RSSI, PER, WTBL, A-MSDU e logs do driver). Todas as senhas Wi-Fi (PSK) são sempre removidas automaticamente.',
+      'Coleta 100% somente leitura em RAM (EEPROM RF, modo E0/T4, registradores N9/TPC/ETBF, CPU por núcleo, espectro 5 GHz, clientes com timeline de MCS, RSSI dos dois lados, PER, WTBL, A-MSDU e logs do driver). Todas as senhas Wi-Fi (PSK) são sempre removidas automaticamente.',
     diagModeLabel: 'Modo de coleta',
-    diagModeLan5: 'Speedtest LAN integrado — 5 s (automático, recomendado)',
-    diagModeLan10: 'Speedtest LAN integrado — 10 s (automático)',
+    diagModeLan5: 'Speedtest LAN integrado — 5 s (8 fluxos TCP)',
+    diagModeLan10: 'Speedtest LAN integrado — 10 s (8 fluxos TCP, recomendado)',
     diagModeInstant: 'Snapshot rápido (~6 s, sem tráfego)',
     diagModeLoad5: 'Speedtest manual externo — 5 s (inicie seu Speedtest agora)',
     diagModeLoad10: 'Speedtest manual externo — 10 s (inicie seu Speedtest agora)',

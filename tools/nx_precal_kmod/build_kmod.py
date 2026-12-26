@@ -16,8 +16,10 @@ Zero kernel-header / vendor-SDK dependency:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -114,6 +116,16 @@ def extract_ref_abi_bytes(data: bytes) -> Dict[str, Any]:
             if name:
                 versions[name] = crc
 
+    # 4. Reference module digest + embedded N9 firmware build tag (for TR-069 upgrade guard)
+    ref_sha256 = hashlib.sha256(data).hexdigest()
+    ref_md5 = hashlib.md5(data).hexdigest()
+    n9_build_tag = ""
+    m_n9 = re.search(rb"t-neptune-mp-mt7915[^\x00]{0,120}", data)
+    if m_n9:
+        n9_build_tag = m_n9.group(0).decode("ascii", "replace")
+    dts = re.findall(rb"20\d{12}", data[m_n9.start() : m_n9.start() + 512]) if m_n9 else []
+    n9_build_date = dts[-1].decode("ascii", "replace") if dts else ""
+
     return {
         "vermagic": vermagic,
         "this_module_size": tm_size,
@@ -122,6 +134,10 @@ def extract_ref_abi_bytes(data: bytes) -> Dict[str, Any]:
         "init_off": init_off,
         "exit_off": exit_off,
         "has_modversions": "__versions" in sec_map,
+        "ref_sha256": ref_sha256,
+        "ref_md5": ref_md5,
+        "n9_build_tag": n9_build_tag,
+        "n9_build_date": n9_build_date,
         "versions": versions,
     }
 

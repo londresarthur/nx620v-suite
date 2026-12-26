@@ -174,7 +174,7 @@ export const WifiPage: React.FC = () => {
 
   const [diagOpen, setDiagOpen] = useState(false);
   const [diagLoading, setDiagLoading] = useState(false);
-  const [diagMode, setDiagMode] = useState<'lan_5' | 'lan_10' | 'instant' | 'manual_5' | 'manual_10'>('lan_5');
+  const [diagMode, setDiagMode] = useState<'lan_5' | 'lan_10' | 'instant' | 'manual_5' | 'manual_10'>('lan_10');
   const [diagIncludeSurvey, setDiagIncludeSurvey] = useState(true);
   const [diagRedactSsid, setDiagRedactSsid] = useState(false);
   const [diagRedactMac, setDiagRedactMac] = useState(false);
@@ -185,8 +185,8 @@ export const WifiPage: React.FC = () => {
   const [spdOpen, setSpdOpen] = useState(false);
   const [spdLoading, setSpdLoading] = useState(false);
   const [spdMode, setSpdMode] = useState<'both' | 'dl' | 'ul'>('both');
-  const [spdSecs, setSpdSecs] = useState<number>(5);
-  const [spdStreams, setSpdStreams] = useState<number>(4);
+  const [spdSecs, setSpdSecs] = useState<number>(8);
+  const [spdStreams, setSpdStreams] = useState<number>(8);
   const [spdResult, setSpdResult] = useState<Record<string, any> | null>(null);
 
   const runLanSpeedtest = async () => {
@@ -412,7 +412,7 @@ export const WifiPage: React.FC = () => {
       const ok = isApiSuccess(r) || Boolean(r.bypass_160mhz);
       notify(
         r.bypass_160mhz
-          ? `160 MHz aplicado (CH ${r.channel_160}) — calibrando rádio e aguardando CAC DFS (~90 s).`
+          ? `160 MHz aplicado (CH ${r.channel_160}) — aguardando CAC DFS legal e destravamento E0 (~75 s).`
           : ok
             ? `Wi-Fi ${iface} salvo (OK)`
             : `Falha ao salvar ${iface} (${r.error || r.errorcode})`,
@@ -750,6 +750,12 @@ export const WifiPage: React.FC = () => {
                 </Grid>
               </Grid>
 
+              {r5.operatingChannelBandwidth === '160MHz' && (
+                <Alert severity="info" sx={{ mb: 1.5, py: 0.5 }}>
+                  <Typography variant="caption">{t('wifi.positioning160Notice')}</Typography>
+                </Alert>
+              )}
+
               <Box sx={{ display: 'flex', justifyContent: 'flex-end' }}>
                 <Button size="small" variant="contained" disabled={savingRadio} onClick={() => saveRadio('ra0')}>
                   {savingRadio ? t('wifi.savingRadio') : t('wifi.saveRadio')}
@@ -845,7 +851,7 @@ export const WifiPage: React.FC = () => {
                         <MenuItem key={ch} value={String(ch)}>
                           {ch === 0
                             ? '0 (Auto)'
-                            : `${ch}${ch === 36 ? ' (160M: 36-64)' : ch === 100 ? ' (160M: 100-128)' : ch >= 52 && ch <= 144 ? ' (DFS)' : ''}`}
+                            : `${ch}${ch === 36 ? ' (160M recomendado: 36-64)' : ch === 100 ? ' (160M: 100-128)' : ch >= 52 && ch <= 144 ? ' (DFS)' : ''}`}
                         </MenuItem>
                       ))}
                     </Select>
@@ -860,12 +866,10 @@ export const WifiPage: React.FC = () => {
                       onChange={(e) => {
                         const bw = e.target.value;
                         if (bw === '160MHz') {
-                          const curCh = Number(r5.channel);
-                          const nextCh = VALID_160_CHANNELS.has(curCh) ? r5.channel : '36';
                           setR5({
                             ...r5,
                             operatingChannelBandwidth: bw,
-                            channel: nextCh,
+                            channel: '36',
                             autoChannelEnable: '0',
                             IEEE80211hEnabled: '1',
                           });
@@ -974,6 +978,12 @@ export const WifiPage: React.FC = () => {
                   </FormControl>
                 </Grid>
               </Grid>
+
+              {r5.operatingChannelBandwidth === '160MHz' && (
+                <Alert severity="info" sx={{ mb: 1.5, py: 0.5 }}>
+                  <Typography variant="caption">{t('wifi.positioning160Notice')}</Typography>
+                </Alert>
+              )}
 
               <Box sx={{ display: 'flex', justifyContent: 'flex-end' }}>
                 <Button size="small" variant="contained" disabled={savingRadio} onClick={() => saveRadio('rai0')}>
@@ -1267,8 +1277,11 @@ export const WifiPage: React.FC = () => {
                   <Chip
                     size="small"
                     color={diagResult.system_and_eeprom?.t4_primed ? 'success' : 'warning'}
-                    label={`T4: ${diagResult.system_and_eeprom?.t4_primed ? 'OK' : 'OFF'}`}
+                    label={`${diagResult.system_and_eeprom?.calibration_mode || (diagResult.system_and_eeprom?.t4_primed ? 'T4' : 'OFF')}: ${diagResult.system_and_eeprom?.t4_primed ? 'OK' : 'OFF'}`}
                   />
+                  {diagResult.clients_and_load?.load_window?.mcs_samples_count > 0 && (
+                    <Chip size="small" label={`MCS ×${diagResult.clients_and_load.load_window.mcs_samples_count}`} />
+                  )}
                   {diagResult.clients_and_load?.stat_post?.temp_c !== undefined && (
                     <Chip size="small" label={`${diagResult.clients_and_load.stat_post.temp_c}°C`} />
                   )}

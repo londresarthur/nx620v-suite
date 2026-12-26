@@ -117,6 +117,7 @@ typedef int32_t (*fn_evt_rftest_cb_t)(void *wlan, void *opbuf, uint32_t mode, vo
 
 /* Capture state for EXT_EVENT 0x04 Pre-Cal dump (used ONLY during cmd=prek_capture) */
 static volatile int g_cap_active = 0;
+static volatile int32_t g_cap_inflight = 0;
 static uint8_t *g_cap_buf = NULL;
 static uint32_t g_cap_max = 0;
 static volatile uint32_t g_cap_pos = 0;
@@ -125,6 +126,8 @@ static uint32_t g_cap_item = 0;
 static fn_evt_rftest_cb_t g_orig_evt_cb = NULL;
 
 static int32_t nx_rftest_capture_cb(void *wlan, void *opbuf, uint32_t mode, void *data, uint32_t len) {
+    int32_t ret = 0;
+    __atomic_add_fetch(&g_cap_inflight, 1, __ATOMIC_SEQ_CST);
     if (g_cap_active && g_cap_buf && data && len >= 16) {
         const uint32_t *w = (const uint32_t *)data;
         uint32_t ev_type  = w[0];
@@ -143,21 +146,35 @@ static int32_t nx_rftest_capture_cb(void *wlan, void *opbuf, uint32_t mode, void
                 printk("[nx_precal_bridge] cap_cb pkt=%u item=0x%08x pay=%u total=%u\n",
                        g_cap_pkts, cal_item, pay_bytes, g_cap_pos);
             }
+            __atomic_sub_fetch(&g_cap_inflight, 1, __ATOMIC_SEQ_CST);
             return 0;
         }
     }
     if (g_orig_evt_cb) {
-        return g_orig_evt_cb(wlan, opbuf, mode, data, len);
+        ret = g_orig_evt_cb(wlan, opbuf, mode, data, len);
     }
-    return 0;
+    __atomic_sub_fetch(&g_cap_inflight, 1, __ATOMIC_SEQ_CST);
+    return ret;
 }
 
+/*
+ * Static (non-stack) MCU response capture buffer (.bss).
+ * Never point attr.rsp_buf to a stack variable: if chip_cmd_tx() times out and
+ * a delayed MCU response arrives later, a stack pointer would corrupt kernel stack.
+ */
 struct nx_rsp_capture {
     uint8_t *buf;
     uint32_t cap;
     uint32_t got_len;
     uint32_t calls;
+    uint32_t gen;
 };
+
+static struct nx_rsp_capture g_rsp_cap;
+static uint8_t g_rsp_buf[4096];
+static volatile int g_rsp_active = 0;
+static volatile int32_t g_rsp_inflight = 0;
+static volatile uint32_t g_rsp_gen = 0;
 
 static int is_kptr(uint64_t addr) {
     return addr >= 0xffffff0000000000ULL;
@@ -178,8 +195,16 @@ static uint64_t parse_dec(const char *s) {
 }
 
 static void nx_generic_rsp_cb(void *msg, char *data, uint16_t len) {
+    __atomic_add_fetch(&g_rsp_inflight, 1, __ATOMIC_SEQ_CST);
+    if (!g_rsp_active) {
+        __atomic_sub_fetch(&g_rsp_inflight, 1, __ATOMIC_SEQ_CST);
+        return;
+    }
     struct nx_rsp_capture *cap = *(struct nx_rsp_capture **)((uint8_t *)msg + 0x10);
-    if (!cap) return;
+    if (!cap || cap != &g_rsp_cap || cap->gen != g_rsp_gen) {
+        __atomic_sub_fetch(&g_rsp_inflight, 1, __ATOMIC_SEQ_CST);
+        return;
+    }
     cap->calls++;
     cap->got_len = len;
     if (cap->buf && data && len > 0) {
@@ -195,6 +220,7 @@ static void nx_generic_rsp_cb(void *msg, char *data, uint16_t len) {
     } else {
         printk("[nx_precal_bridge] rsp_cb: len=%u\n", (unsigned)len);
     }
+    __atomic_sub_fetch(&g_rsp_inflight, 1, __ATOMIC_SEQ_CST);
 }
 
 static int send_raw_extcmd(
@@ -219,10 +245,19 @@ static int send_raw_extcmd(
         return -12;
     }
 
-    struct nx_rsp_capture cap;
-    memset(&cap, 0, sizeof(cap));
-    cap.buf = rsp_out;
-    cap.cap = rsp_cap;
+    int want_rsp = (rsp_out && rsp_cap > 0) ? 1 : 0;
+    uint32_t use_cap = (rsp_cap > sizeof(g_rsp_buf)) ? (uint32_t)sizeof(g_rsp_buf) : rsp_cap;
+
+    g_rsp_active = 0;
+    __sync_synchronize();
+    uint32_t gen = __atomic_add_fetch(&g_rsp_gen, 1U, __ATOMIC_SEQ_CST);
+    memset(&g_rsp_cap, 0, sizeof(g_rsp_cap));
+    if (want_rsp) {
+        memset(g_rsp_buf, 0, use_cap);
+        g_rsp_cap.buf = g_rsp_buf;
+        g_rsp_cap.cap = use_cap;
+        g_rsp_cap.gen = gen;
+    }
 
     struct nx_cmd_msg_attr attr;
     memset(&attr, 0, sizeof(attr));
@@ -232,17 +267,45 @@ static int send_raw_extcmd(
     attr.ctrl_flags = flags;
     attr.rsp_expect_size = rsp_expect;
     attr.timeout_ms = tmo_ms;
-    attr.rsp_buf = (rsp_out && rsp_cap > 0) ? &cap : NULL;
-    attr.rsp_handler = (rsp_out && rsp_cap > 0) ? nx_generic_rsp_cb : NULL;
+    attr.rsp_buf = want_rsp ? &g_rsp_cap : NULL;
+    attr.rsp_handler = want_rsp ? nx_generic_rsp_cb : NULL;
 
     init_fn(msg, &attr);
     if (payload && payload_len > 0) {
         append_fn(msg, payload, payload_len);
     }
+    __sync_synchronize();
+    if (want_rsp) {
+        g_rsp_active = 1;
+        __sync_synchronize();
+    }
+
     int32_t ret = tx_fn(pAd, msg);
-    if (rsp_got) *rsp_got = cap.got_len;
+
+    g_rsp_active = 0;
+    __sync_synchronize();
+    uint32_t drain_ms = 0;
+    while (__atomic_load_n(&g_rsp_inflight, __ATOMIC_SEQ_CST) > 0 && drain_ms < 1000U) {
+        msleep(10U);
+        drain_ms += 10U;
+    }
+
+    if (ret != 0) {
+        /* Guard against late MCU response arriving after timeout before module unload */
+        printk("[nx_precal_bridge] NX_BRIDGE_MCU_TIMEOUT ecid=0x%02x ret=%d (draining 3000ms)\n",
+               ecid, ret);
+        msleep(3000U);
+    }
+
+    uint32_t got = g_rsp_cap.got_len;
+    uint32_t calls = g_rsp_cap.calls;
+    if (want_rsp && got > 0) {
+        uint32_t copy_n = (got < use_cap) ? got : use_cap;
+        memcpy(rsp_out, g_rsp_buf, copy_n);
+    }
+    if (rsp_got) *rsp_got = got;
     printk("[nx_precal_bridge] extcmd ecid=0x%02x flags=0x%02x plen=%u ret=%d rsp_calls=%u rsp_len=%u\n",
-           ecid, flags, payload_len, ret, cap.calls, cap.got_len);
+           ecid, flags, payload_len, ret, calls, got);
     return ret;
 }
 
@@ -476,14 +539,20 @@ int init_module(void) {
             waited += 20U;
         }
 
-        /* Restore original callback BEFORE freeing buffer or returning */
+        /* Restore original callback and drain ALL in-flight callbacks BEFORE freeing buffer */
         g_cap_active = 0;
         *cb_slot = g_orig_evt_cb;
         __sync_synchronize();
-        msleep(100U);
+        uint32_t drain_ms = 0;
+        while (__atomic_load_n(&g_cap_inflight, __ATOMIC_SEQ_CST) > 0 && drain_ms < 2000U) {
+            msleep(10U);
+            drain_ms += 10U;
+        }
+        msleep(50U);
 
         uint32_t got = g_cap_pos;
         uint32_t pkts = g_cap_pkts;
+        int32_t leftover = __atomic_load_n(&g_cap_inflight, __ATOMIC_SEQ_CST);
         g_cap_buf = NULL;
         g_orig_evt_cb = NULL;
 
@@ -491,13 +560,13 @@ int init_module(void) {
             write_tmp_file(out_file, buf, got);
         }
         vfree(buf);
-        printk("[nx_precal_bridge] NX_BRIDGE_PREK_CAP item=0x%08x band=%u ret=%d pkts=%u bytes=%u/%u\n",
-               cal_item, bidx, r, pkts, got, exp_len);
+        printk("[nx_precal_bridge] NX_BRIDGE_PREK_CAP item=0x%08x band=%u ret=%d pkts=%u bytes=%u/%u inflight=%d\n",
+               cal_item, bidx, r, pkts, got, exp_len, leftover);
     } else if (strcmp(c, "upload_dpd") == 0) {
         if (!is_kptr(p_alloc_msg) || !is_kptr(p_init_msg) || !is_kptr(p_app_msg) || !is_kptr(p_chip_tx)) {
             rc = -22; goto out;
         }
-        uint8_t dpd_band = (uint8_t)parse_dec(p_arg0); /* 0=5G (0xe0002c10), 1=2G (0xe0002400) */
+        uint8_t dpd_band = (uint8_t)parse_dec(p_arg0); /* 0=5G Sx[0] (0xe0002c10), 1=5G Sx[1] (0xe0002400) */
         uint8_t *buf = (uint8_t *)vmalloc(4096U);
         uint8_t *pkt = (uint8_t *)vmalloc(1040U);
         if (!buf || !pkt) {
@@ -516,8 +585,8 @@ int init_module(void) {
                 pkt[0] = 0;        /* dir */
                 pkt[1] = 1;        /* valid */
                 pkt[6] = 0;        /* action */
-                pkt[7] = idx;      /* idx: 0=TxDPD, 1=TxFlatness */
-                pkt[8] = dpd_band; /* 0=5G (0xe0002c10), 1=2G (0xe0002400) */
+                pkt[7] = idx;      /* idx: 0=first 1024 B, 1=second 1024 B of 4x452 B block */
+                pkt[8] = dpd_band; /* 0=5G Sx[0] (0xe0002c10), 1=5G Sx[1] (0xe0002400) */
                 uint32_t clen = 1024U;
                 memcpy(pkt + 12U, &clen, 4U);
                 memcpy(pkt + 16U, buf + (uint32_t)idx * 1024U, 1024U);

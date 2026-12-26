@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 SPEEDD_BIN_PATH = Path(__file__).resolve().parent / "bin" / "nx_speedd"
-SPEEDD_SHA256 = "736124c6584dc72b6faa3be4f7a8d2cd185f32dc5c1978a6b7296d7713e16f45"
+SPEEDD_SHA256 = "6d7fb53fe79cefc7bf17c5d4907d92bbb0c2f3f4f7e67564093105c53dc2b1c1"
 REMOTE_SPEEDD_PATH = "/var/tmp/nx_speedd"
 REMOTE_SPEEDD_LOG = "/var/tmp/nx_speedd.log"
 DEFAULT_SPEEDD_PORT = 5201
@@ -59,9 +59,15 @@ def deploy_speedd(run_shell_fn: Callable[[str, float], str]) -> Dict[str, Any]:
     if cur_md5 != local_md5:
         run_shell_fn(f"killall nx_speedd 2>/dev/null || true; rm -f {REMOTE_SPEEDD_PATH}", 8.0)
         step = 1024
+        batch_lines: List[str] = []
         for i in range(0, len(data), step):
             hx = "".join(f"\\x{b:02x}" for b in data[i : i + step])
-            run_shell_fn(f'echo -ne "{hx}" >> {REMOTE_SPEEDD_PATH}', 10.0)
+            batch_lines.append(f'echo -ne "{hx}" >> {REMOTE_SPEEDD_PATH}')
+            if len(batch_lines) >= 6:
+                run_shell_fn("; ".join(batch_lines), 15.0)
+                batch_lines.clear()
+        if batch_lines:
+            run_shell_fn("; ".join(batch_lines), 15.0)
         rem_md5 = run_shell_fn(
             f"md5sum {REMOTE_SPEEDD_PATH} 2>/dev/null | awk '{{print $1}}'", 8.0
         ).strip().lower()
@@ -87,9 +93,9 @@ def start_speedd(
     p = max(1024, min(65535, int(port)))
     idle = max(30, min(600, int(idle_secs)))
     out = run_shell_fn(
-        f"killall nx_speedd 2>/dev/null || true; sleep 0.2; "
+        f"killall nx_speedd 2>/dev/null || true; (usleep 200000 2>/dev/null || sleep 1); "
         f"({REMOTE_SPEEDD_PATH} {p} {safe_ip} {idle} </dev/null >{REMOTE_SPEEDD_LOG} 2>&1 &); "
-        f"sleep 0.4; cat {REMOTE_SPEEDD_LOG} 2>/dev/null || true",
+        f"(usleep 400000 2>/dev/null || sleep 1); cat {REMOTE_SPEEDD_LOG} 2>/dev/null || true",
         10.0,
     )
     return out.strip()
@@ -195,17 +201,39 @@ def run_tcp_burst(
     secs: int = 5,
     streams: int = 4,
     on_midpoint: Optional[Callable[[], Any]] = None,
+    on_sample: Optional[Callable[[], Any]] = None,
+    sample_interval: float = 1.5,
 ) -> Dict[str, Any]:
-    """Executa rajada TCP paralela (`dl` ou `ul`) e opcionalmente executa callback no ponto médio."""
+    """Executa rajada TCP paralela (`dl` ou `ul`) com amostragem periódica opcional ou callback no ponto médio."""
     d_secs = max(1, min(15, int(secs)))
     n_streams = max(1, min(8, int(streams)))
     worker = _dl_worker if direction == "dl" else _ul_worker
 
     t0 = time.perf_counter()
     mid_val: Any = None
+    samples: List[Any] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=n_streams) as ex:
         futs = [ex.submit(worker, host, port, d_secs) for _ in range(n_streams)]
-        if on_midpoint is not None:
+        if on_sample is not None:
+            interval = max(0.6, float(sample_interval))
+            deadline = t0 + max(0.8, d_secs - 0.3)
+            time.sleep(min(interval, max(0.5, d_secs / 3.0)))
+            while time.perf_counter() < deadline:
+                if all(f.done() for f in futs):
+                    break
+                try:
+                    s_val = on_sample()
+                    if s_val is not None:
+                        samples.append(s_val)
+                except Exception:
+                    pass
+                rem = deadline - time.perf_counter()
+                if rem <= 0.2:
+                    break
+                time.sleep(min(interval, rem))
+            if samples:
+                mid_val = samples[len(samples) // 2]
+        elif on_midpoint is not None:
             time.sleep(max(0.5, d_secs / 2.0))
             try:
                 mid_val = on_midpoint()
@@ -225,6 +253,7 @@ def run_tcp_burst(
         "mbps": round(total_bytes * 8.0 / (elapsed * 1_000_000.0), 1),
         "errors": errs[:4],
         "midpoint": mid_val,
+        "samples": samples,
     }
 
 

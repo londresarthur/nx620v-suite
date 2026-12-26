@@ -7,16 +7,19 @@ Daemon C estático (~50 KB, sem dependências externas) executado temporariament
 - Encerra automaticamente após o término do teste e possui `idle_timeout` interno (padrão `120–180 s`) para nunca permanecer rodando órfão na RAM.
 - Nenhum dado é gravado na flash: o binário reside apenas em `/var/tmp` (RAM) durante a sessão.
 
+## Protocolos suportados (`nx_speedd` + `nx_speedc`)
+- **TCP bruto multi-stream:** `DL <secs>` (1..60 s) e `UL` (com descarte de janela de warm-up no cliente `nx_speedc.exe --warmup 2 --secs 10`).
+- **UDP taxa fixa (*paced*):** `UDP_DL <secs> <target_mbps> <pkt_bytes> <udp_port>` — envia datagramas UDP com ritmo controlado exclusivamente para o IP do peer TCP conectado na LAN, medindo taxa útil e perda sem interferência do controle de congestionamento TCP.
+- **HTTP/1.1:** `/ping`, `/dl?mb=<N>`, `/ul`.
+
 ## Recompilação reproduzível
 
 ```powershell
-uvx --from ziglang python-zig cc -target aarch64-linux-musl -O2 -s -static `
+# Servidor ARM64 (estático, musl)
+uvx --from ziglang python-zig cc -target aarch64-linux-musl -O2 -s -static -Wall -Werror `
   -o web/backend/bin/nx_speedd tools/nx_speedd/nx_speedd.c -lpthread
-```
 
-Ou com Zig instalado no sistema:
-
-```sh
-zig cc -target aarch64-linux-musl -O2 -s -static \
-  -o web/backend/bin/nx_speedd tools/nx_speedd/nx_speedd.c -lpthread
+# Cliente Windows x64 (TCP + UDP + warm-up + bind de interface)
+uvx --from ziglang python-zig cc -target x86_64-windows-gnu -O2 -s -Wall -Werror `
+  -o tools/nx_speedd/nx_speedc.exe tools/nx_speedd/nx_speedc.c -lws2_32
 ```

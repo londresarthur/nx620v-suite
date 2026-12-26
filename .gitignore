@@ -13,6 +13,8 @@ web/data/
 data/precal/
 tools/nx_precal_kmod/*.ko
 tools/nx_precal_kmod/*.o
+tools/nx_speedd/nx_speedc.exe
+tools/nx_speedd/nx_speedc_arm64
 *.db
 *.db-wal
 *.db-shm

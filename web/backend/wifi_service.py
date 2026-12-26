@@ -5,11 +5,11 @@ Serviço Wi-Fi 6 de Engenharia para os rádios MediaTek do TP-Link NX620v:
 
 Combina:
   1. Controles persistentes via TR-181 (DEV2_ADT_WIFI_COMMON / DEV2_WIFI_RADIO / DEV2_WIFI_SSID / DEV2_WIFI_ASSOC_DEV)
-  2. Receita 100% em RAM e 100% legal com DFS ativo para 160 MHz (~1.35 Gbps, PER < 1%, zero escrita na flash):
-     - Primer de calibração T4 pós-boot 100% legal com `DfsEnable=1` + `IEEE80211H=1` (`5GePA=0` em `tmpfs`, aguarda CAC silencioso de ~65 s até `RDMode=0` e dispara `PhyChannel` 80M→160M no bloco já liberado -> ~513 ms de calibração N9 na SRAM)
+  2. Receita 100% em RAM e 100% legal com DFS ativo para 160 MHz (~1.35–1.47 Gbps, PER < 1%, zero escrita na flash):
+     - Destravamento pós-CAC **E0 (padrão)**: sobe `rai0` 1× em 160 MHz com `DfsEnable=1` + `IEEE80211H=1`, aguarda 1 único CAC DFS legal (~65 s até `RDMode=0`) e injeta LUT DPD Identidade + Flatness Unitária sintéticas (`2048 B`, zero dados de iPA por unidade) via `nx_precal_bridge.ko` com guarda composta (6 palavras DLM N9 + build N9 + SHA-256 `mt_wifi.ko`), limpando `0x002456ac=0` e disparando `PhyChannel 80M→160M` (~6,7 s; fallback automático para primer legal `T4` se `E0` não estiver disponível)
      - EEPROM 5 GHz em `tmpfs` com `0x197=0x00` (eTSSI OFF) e `0x052=0x96` + `DisableCalFree=1` no `.dat` (mantém base 22 dBm intacta para alcance à distância)
-     - Otimizações MAC comprovadas em ablação A/B/A (+150 Mbps): `HT_MpduDensity=0`, `MuOfdmaDlEnable=0`, `MuMimoDlEnable=0`, `TxBurst=1`, `VHT_BW=2;2;2;2;2;2;2`
-     - Mantém 4×4 (`0x190=0x64`) na EEPROM com anúncio 2×2 (`HT_TxStream=2`/`HT_RxStream=2`), `TxPower=100%`, Explicit/Implicit Beamforming ON e `SKUCtrl=1`
+     - Otimizações MAC: `HT_MpduDensity=0`, `MuOfdmaDlEnable=0`, `MuMimoDlEnable=0`, `TxBurst=1`, `VHT_BW=2;2;2;2;2;2;2`
+     - Mantém 4×4 (`0x190=0x64`) na EEPROM com anúncio 2×2 (`HT_TxStream=2`/`HT_RxStream=2`), `TxPower=100%`, Explicit/Implicit Beamforming ON e `SKUCtrl=1`; canal padrão recomendado: **CH 36 (`cen50`)**
   3. Controles finos em tempo real via `iwpriv <iface> set <Param>=<Valor>`
   4. Telemetria RF (`iwpriv <iface> stat`: temperatura do chip, Channel Utilization %, TX/RX PER %)
   5. Scanner de espectro (`iwpriv <iface> get_site_survey`) e tabela de clientes conectados
@@ -20,8 +20,12 @@ from __future__ import annotations
 import concurrent.futures
 from datetime import datetime, timezone
 import logging
+import os
+from pathlib import Path
 import re
 import shlex
+import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -48,6 +52,10 @@ DAT_5G_BASE = "/tmp/nx620v_b1.dat.base"
 T4_PRIMED_FLAG = "/tmp/nx620v_160_t4_primed"
 T4_PRIMED_CEN50_FLAG = "/tmp/nx620v_160_t4_primed_cen50"
 T4_PRIMED_CEN114_FLAG = "/tmp/nx620v_160_t4_primed_cen114"
+E0_PRIMED_CEN50_FLAG = "/tmp/nx620v_160_e0_primed_cen50"
+E0_PRIMED_CEN114_FLAG = "/tmp/nx620v_160_e0_primed_cen114"
+E0_REMOTE_KO_PATH = "/tmp/nx_precal_bridge.ko"
+E0_REMOTE_BIN_PATH = "/tmp/nx_dpd_identity.bin"
 APPLY_SCRIPT_PATH = "/tmp/nx620v_apply_160.sh"
 REVERT_SCRIPT_PATH = "/tmp/nx620v_revert_160.sh"
 STATUS_160_FILE = "/tmp/nx620v_160.status"
@@ -76,13 +84,21 @@ def build_apply_160_script(
     force_reprime: bool = False,
     wait_cos: bool = False,
     pre_dat_md5: str = "",
+    e0_params: str = "",
 ) -> str:
-    """Gera script BusyBox sh autônomo executado em background no roteador (100% seguro sobre Wi-Fi e 100% legal com DFS)."""
+    """Gera script BusyBox sh autônomo executado em background no roteador (100% seguro sobre Wi-Fi e 100% legal com DFS).
+
+    Quando `e0_params` é fornecido (e `/tmp/nx_precal_bridge.ko` + `/tmp/nx_dpd_identity.bin` foram enviados antes),
+    executa o caminho rápido **E0** (1 único CAC DFS legal + ~6,7 s de injeção de LUT Identidade + Flatness Unitária),
+    com fallback automático para o primer legal T4 caso E0 falhe no roteador.
+    """
     ch = int(channel)
     cen160, cen80, ext_cha = _calc_160_geometry(ch)
     fp = "1" if force_reprime else "0"
     wc = "1" if wait_cos else "0"
     md5_clean = re.sub(r"[^0-9a-fA-F]", "", pre_dat_md5 or "")
+    e0_clean = re.sub(r"[^0-9a-zA-Z_= ]", "", (e0_params or "").strip())
+    e0_ready = "1" if e0_clean else "0"
     return f"""#!/bin/sh
 trap '' HUP
 PATH=/usr/sbin:/sbin:/usr/bin:/bin
@@ -95,6 +111,10 @@ EXT_CHA={ext_cha}
 FORCE_REPRIME={fp}
 WAIT_COS={wc}
 PRE_MD5="{md5_clean}"
+E0_READY={e0_ready}
+E0_PARAMS="{e0_clean}"
+E0_KO="{E0_REMOTE_KO_PATH}"
+E0_BIN="{E0_REMOTE_BIN_PATH}"
 
 MISC_DIR="{MISC_RO_DIR}"
 MISC_BAK="{MISC_RO_BACKUP}"
@@ -104,6 +124,7 @@ DAT_FILE="{DAT_5G_PATH}"
 DAT_BASE="{DAT_5G_BASE}"
 PRIMED_FLAG="{T4_PRIMED_FLAG}"
 PRIMED_BLK_FLAG="{T4_PRIMED_FLAG}_cen{cen160}"
+E0_BLK_FLAG="/tmp/nx620v_160_e0_primed_cen{cen160}"
 STATUS_FILE="{STATUS_160_FILE}"
 CANCEL_FILE="{CANCEL_160_FILE}"
 LOCK_DIR="{LOCK_160_DIR}"
@@ -226,7 +247,7 @@ case " $UP_IFACES " in
 esac
 cp "$DAT_FILE" "$DAT_BASE"
 
-if [ "$FORCE_REPRIME" = "1" ] || [ ! -f "$PRIMED_BLK_FLAG" ]; then
+run_t4_primer() {{
     set_status "PRIMING_T4" "calibrando SRAM N9 legalmente pos-CAC DFS (CH $TARGET_CH / cen $CEN160)"
     cp "$E2P_ORIG" "$E2P_FILE"
     chmod 644 "$E2P_FILE"
@@ -257,49 +278,138 @@ if [ "$FORCE_REPRIME" = "1" ] || [ ! -f "$PRIMED_BLK_FLAG" ]; then
     /usr/sbin/iwpriv rai0 set PhyChannel="1-1-2-3-$EXT_CHA-$TARGET_CH-$CEN160-0-2-3-$CEN160-0" >/dev/null 2>&1 || true
     sleep 2
     touch "$PRIMED_FLAG" "$PRIMED_BLK_FLAG"
-fi
+}}
 
-set_status "APPLYING_160" "aplicando perfil calibrado 160 MHz CH $TARGET_CH"
-cp "$DAT_BASE" "$DAT_FILE"
-cp "$E2P_ORIG" "$E2P_FILE"
-chmod 644 "$E2P_FILE"
-echo -ne "\\x96" | dd of="$E2P_FILE" bs=1 seek=$((0x52)) conv=notrunc 2>/dev/null
-echo -ne "\\x00" | dd of="$E2P_FILE" bs=1 seek=$((0x197)) conv=notrunc 2>/dev/null
+apply_160_profile() {{
+    set_status "APPLYING_160" "aplicando perfil 160 MHz CH $TARGET_CH"
+    cp "$DAT_BASE" "$DAT_FILE"
+    cp "$E2P_ORIG" "$E2P_FILE"
+    chmod 644 "$E2P_FILE"
+    echo -ne "\\x96" | dd of="$E2P_FILE" bs=1 seek=$((0x52)) conv=notrunc 2>/dev/null
+    echo -ne "\\x00" | dd of="$E2P_FILE" bs=1 seek=$((0x197)) conv=notrunc 2>/dev/null
 
-set_kv AutoChannelSelect 0
-set_kv Channel "$TARGET_CH"
-set_kv HT_BW 1
-set_kv VHT_BW "2;2;2;2;2;2;2"
-set_kv HT_TxStream 2
-set_kv HT_RxStream 2
-set_kv IEEE80211H 1
-set_kv DfsEnable 1
-set_kv DisableCalFree 1
-set_kv HT_MpduDensity 0
-set_kv MuOfdmaDlEnable 0
-set_kv MuMimoDlEnable 0
-set_kv TxBurst 1
+    set_kv AutoChannelSelect 0
+    set_kv Channel "$TARGET_CH"
+    set_kv HT_BW 1
+    set_kv VHT_BW "2;2;2;2;2;2;2"
+    set_kv HT_TxStream 2
+    set_kv HT_RxStream 2
+    set_kv IEEE80211H 1
+    set_kv DfsEnable 1
+    set_kv DisableCalFree 1
+    set_kv HT_MpduDensity 0
+    set_kv MuOfdmaDlEnable 0
+    set_kv MuMimoDlEnable 0
+    set_kv TxBurst 1
 
-down_all_5g "$UP_IFACES"
-sleep 2
-up_all_5g "$UP_IFACES"
-sleep 3
+    down_all_5g "$UP_IFACES"
+    sleep 2
+    up_all_5g "$UP_IFACES"
+    sleep 3
 
-MARK="NX160CHK_$$"
-echo "$MARK" > /dev/kmsg 2>/dev/null || true
-/usr/sbin/iwpriv rai0 show devinfo >/dev/null 2>&1 || true
-WDEV0=$(dmesg | tail -n 450 | awk -v m="$MARK" 'index($0,m){{f=1;next}} f{{print}}' | awk '/wdev\\(0\\)/{{p=1;next}} /wdev\\([1-9]\\)/{{p=0}} p{{print}}')
-if ! echo "$WDEV0" | grep -q "160C" || ! echo "$WDEV0" | grep -qE "channel[[:space:]]*:[[:space:]]*$TARGET_CH$"; then
-    /usr/sbin/iwpriv rai0 set HtBw=1 >/dev/null 2>&1 || true
-    /usr/sbin/iwpriv rai0 set VhtBw=2 >/dev/null 2>&1 || true
-    /usr/sbin/iwpriv rai0 set Channel="$TARGET_CH" >/dev/null 2>&1 || true
+    MARK="NX160CHK_$$"
+    echo "$MARK" > /dev/kmsg 2>/dev/null || true
+    /usr/sbin/iwpriv rai0 show devinfo >/dev/null 2>&1 || true
+    WDEV0=$(dmesg | tail -n 450 | awk -v m="$MARK" 'index($0,m){{f=1;next}} f{{print}}' | awk '/wdev\\(0\\)/{{p=1;next}} /wdev\\([1-9]\\)/{{p=0}} p{{print}}')
+    if ! echo "$WDEV0" | grep -q "160C" || ! echo "$WDEV0" | grep -qE "channel[[:space:]]*:[[:space:]]*$TARGET_CH$"; then
+        /usr/sbin/iwpriv rai0 set HtBw=1 >/dev/null 2>&1 || true
+        /usr/sbin/iwpriv rai0 set VhtBw=2 >/dev/null 2>&1 || true
+        /usr/sbin/iwpriv rai0 set Channel="$TARGET_CH" >/dev/null 2>&1 || true
+        sleep 1
+    fi
+}}
+
+read_mac_hex() {{
+    /usr/sbin/iwpriv rai0 mac "$1" 2>/dev/null | awk -F: '{{gsub(/[^0-9A-Fa-f]/,"",$NF); print tolower($NF)}}' | tail -n 1
+}}
+
+run_e0_unlock() {{
+    set_status "APPLYING_E0" "destravando 160 MHz E0 (LUT Identidade + Flatness Unitaria) CH $TARGET_CH"
+    if [ ! -f "$E0_KO" ] || [ ! -f "$E0_BIN" ] || [ -z "$E0_PARAMS" ]; then
+        echo "E0_SKIP: missing artifacts"
+        return 1
+    fi
+    # Guarda composta de 5 palavras da tabela DLM N9 antes de qualquer escrita em 0x002456ac
+    W0=$(read_mac_hex 00245698)
+    W1=$(read_mac_hex 0024569c)
+    W2=$(read_mac_hex 002456a0)
+    W3=$(read_mac_hex 002456a4)
+    W4=$(read_mac_hex 002456a8)
+    if [ "$W0" != "00000302" ] || [ "$W1" != "00000004" ] || [ "$W2" != "00000008" ] || [ "$W3" != "00000504" ] || [ "$W4" != "00000010" ]; then
+        echo "E0_ABORT: DLM signature mismatch ($W0 $W1 $W2 $W3 $W4)"
+        return 1
+    fi
+    for p_arg in 0 1; do
+        /sbin/rmmod nx_precal_bridge 2>/dev/null || true
+        DM_MK="NXE0UP_${{p_arg}}_$$"
+        echo "$DM_MK" > /dev/kmsg 2>/dev/null || true
+        if ! /sbin/insmod "$E0_KO" iface=rai0 $E0_PARAMS cmd=upload_dpd p_arg0=$p_arg in_file="$E0_BIN" 2>&1; then
+            echo "E0_ERR: insmod upload_dpd p_arg0=$p_arg failed"
+            sleep 4
+            /sbin/rmmod nx_precal_bridge 2>/dev/null || true
+            return 1
+        fi
+        DM_UP=$(dmesg | tail -n 120 | awk -v m="$DM_MK" 'index($0,m){{f=1;next}} f{{print}}')
+        if echo "$DM_UP" | grep -qE "FWCmdTimeout|NX_MCU_TIMEOUT"; then
+            echo "E0_ERR: MCU timeout during p_arg0=$p_arg"
+            sleep 5
+            /sbin/rmmod nx_precal_bridge 2>/dev/null || true
+            return 1
+        fi
+        /sbin/rmmod nx_precal_bridge 2>/dev/null || true
+    done
+    /usr/sbin/iwpriv rai0 mac 002456ac=00000000 >/dev/null 2>&1 || true
+    /usr/sbin/iwpriv rai0 set fwlog=0:2 >/dev/null 2>&1 || true
+    /usr/sbin/iwpriv rai0 set fw_dbg=15 >/dev/null 2>&1 || true
+    dmesg -c >/dev/null 2>&1 || true
+    /usr/sbin/iwpriv rai0 set PhyChannel="1-1-1-2-$EXT_CHA-$TARGET_CH-$CEN80-0-2-2-$CEN80-0" >/dev/null 2>&1 || true
     sleep 1
+    /usr/sbin/iwpriv rai0 set PhyChannel="1-1-2-3-$EXT_CHA-$TARGET_CH-$CEN160-0-2-3-$CEN160-0" >/dev/null 2>&1 || true
+    sleep 2
+    /usr/sbin/iwpriv rai0 set fwlog=0:0 >/dev/null 2>&1 || true
+    /usr/sbin/iwpriv rai0 set fw_dbg=0 >/dev/null 2>&1 || true
+    /usr/sbin/iwpriv rai0 set AutoRate=1 >/dev/null 2>&1 || true
+    /usr/sbin/iwpriv rai0 set AutoRatePerBSS=1 >/dev/null 2>&1 || true
+    DM_AP=$(dmesg | grep -E "Directly apply|Bypass load|DPD: SwMode" || true)
+    echo "$DM_AP"
+    if echo "$DM_AP" | grep -q "e0002c10" && echo "$DM_AP" | grep -q "e0002400"; then
+        touch "$PRIMED_FLAG" "$PRIMED_BLK_FLAG" "$E0_BLK_FLAG"
+        rm -f "$E0_KO" "$E0_BIN"
+        echo "E0_UNLOCK_OK"
+        return 0
+    fi
+    echo "E0_WARN: Directly apply proof missing in dmesg"
+    rm -f "$E0_KO" "$E0_BIN"
+    return 1
+}}
+
+CAL_MODE="T4"
+if [ "$E0_READY" = "1" ] && [ -f "$E0_KO" ] && [ -f "$E0_BIN" ]; then
+    apply_160_profile
+    set_status "WAITING_CAC" "aguardando CAC DFS legal (~65s) antes do E0 CH $TARGET_CH"
+    wait_dfs_cac_done || true
+    sleep 1
+    if run_e0_unlock; then
+        CAL_MODE="E0"
+    else
+        echo "E0_FALLBACK_T4: revertendo para primer legal T4"
+        run_t4_primer
+        apply_160_profile
+        CAL_MODE="T4_FALLBACK"
+    fi
+else
+    if [ "$FORCE_REPRIME" = "1" ] || [ ! -f "$PRIMED_BLK_FLAG" ]; then
+        run_t4_primer
+    fi
+    apply_160_profile
+    /usr/sbin/iwpriv rai0 set AutoRate=1 >/dev/null 2>&1 || true
+    /usr/sbin/iwpriv rai0 set AutoRatePerBSS=1 >/dev/null 2>&1 || true
 fi
 
 E52=$(/usr/sbin/iwpriv rai0 e2p 52 2>/dev/null | awk -F: '/0x0052/{{gsub(/[^0-9A-Fa-fx]/,"",$2); print $2}}' | tail -n 1)
 E190=$(/usr/sbin/iwpriv rai0 e2p 190 2>/dev/null | awk -F: '/0x0190/{{gsub(/[^0-9A-Fa-fx]/,"",$2); print $2}}' | tail -n 1)
 E197=$(/usr/sbin/iwpriv rai0 e2p 197 2>/dev/null | awk -F: '/0x0197/{{gsub(/[^0-9A-Fa-fx]/,"",$2); print $2}}' | tail -n 1)
-set_status "DONE" "ch=$TARGET_CH e2p52=$E52 e2p190=$E190 e2p197=$E197"
+set_status "DONE" "mode=$CAL_MODE ch=$TARGET_CH e2p52=$E52 e2p190=$E190 e2p197=$E197"
 """
 
 
@@ -325,7 +435,12 @@ STATUS_FILE="{STATUS_160_FILE}"
 if mount | grep -q "tmpfs on $MISC_DIR"; then
     umount "$MISC_DIR" 2>/dev/null || true
 fi
-rm -rf "$MISC_BAK" "$PRIMED_FLAG" "${{PRIMED_FLAG}}_cen50" "${{PRIMED_FLAG}}_cen114" "$DAT_BASE" "$STATUS_FILE"
+rm -rf "$MISC_BAK" "$PRIMED_FLAG" "${{PRIMED_FLAG}}_cen50" "${{PRIMED_FLAG}}_cen114" "{E0_PRIMED_CEN50_FLAG}" "{E0_PRIMED_CEN114_FLAG}" "{E0_REMOTE_KO_PATH}" "{E0_REMOTE_BIN_PATH}" "$DAT_BASE" "$STATUS_FILE"
+# Restaura mascara de bypass DPD 5G de fabrica na DLM N9 se a assinatura bater
+DLM0=$(/usr/sbin/iwpriv rai0 mac 00245698 2>/dev/null | awk -F: '{{gsub(/[^0-9A-Fa-f]/,"",$NF); print tolower($NF)}}' | tail -n 1)
+if [ "$DLM0" = "00000302" ]; then
+    /usr/sbin/iwpriv rai0 mac 002456ac=00000020 >/dev/null 2>&1 || true
+fi
 
 if [ "$WAIT_COS" = "1" ]; then
     i=0
@@ -503,6 +618,12 @@ def parse_base2_status(raw: str) -> Dict[str, Any]:
         primed_blocks.append(50)
     if "PRIMED_114=1" in raw:
         primed_blocks.append(114)
+    e0_blocks: List[int] = []
+    if "E0_50=1" in raw:
+        e0_blocks.append(50)
+    if "E0_114=1" in raw:
+        e0_blocks.append(114)
+    e0_primed = bool(e0_blocks)
     applying = "LOCKED=1" in raw
     m52 = re.search(r"\[0x0052\]\s*:\s*(0x[0-9A-Fa-f]+)", raw)
     m190 = re.search(r"\[0x0190\]\s*:\s*(0x[0-9A-Fa-f]+)", raw)
@@ -519,20 +640,35 @@ def parse_base2_status(raw: str) -> Dict[str, Any]:
     # e2p 52 retorna word 16-bit (ex.: 0x0096); e2p 197 retorna 0x0D00 (byte baixo 0x00 = eTSSI OFF)
     e2p_52_ok = e2p_52.endswith("96")
     e2p_197_ok = e2p_197.endswith("00")
-    active = bool(tmpfs_mounted and (t4_primed or primed_blocks) and e2p_52_ok and e2p_197_ok and not applying)
+    active = bool(tmpfs_mounted and (t4_primed or primed_blocks or e0_primed) and e2p_52_ok and e2p_197_ok and not applying)
+    cal_mode = "E0" if e0_primed else ("T4" if (t4_primed or primed_blocks) else "NONE")
     return {
         "active": active,
         "applying": applying,
         "state": state,
         "detail": detail,
+        "calibration_mode": cal_mode,
         "tmpfs_mounted": tmpfs_mounted,
-        "t4_primed": bool(t4_primed or primed_blocks),
+        "e0_primed": e0_primed,
+        "e0_primed_blocks": e0_blocks,
+        "t4_primed": bool(t4_primed or primed_blocks or e0_primed),
         "t4_primed_blocks": primed_blocks,
         "e2p_52": e2p_52,
         "e2p_190": e2p_190,
         "e2p_197": e2p_197,
         "disable_calfree": dcf_on,
     }
+
+
+class _PrecalSSHAdapter:
+    """Adapta PersistentSSHBridge (str) para a interface ModemAT.run_shell(List[str]) usada por precal_manager."""
+
+    def __init__(self, ssh: PersistentSSHBridge):
+        self._ssh = ssh
+
+    def run_shell(self, commands: Any, timeout: float = 20.0) -> str:
+        cmd_str = "\n".join(str(c) for c in commands) if isinstance(commands, (list, tuple)) else str(commands)
+        return self._ssh.run_shell(cmd_str, timeout=timeout, retry=True)
 
 
 class WifiEngineeringService:
@@ -591,6 +727,8 @@ class WifiEngineeringService:
                 f'[ -f {T4_PRIMED_FLAG} ] && echo "PRIMED=1" || echo "PRIMED=0"; '
                 f'[ -f {T4_PRIMED_CEN50_FLAG} ] && echo "PRIMED_50=1" || echo "PRIMED_50=0"; '
                 f'[ -f {T4_PRIMED_CEN114_FLAG} ] && echo "PRIMED_114=1" || echo "PRIMED_114=0"; '
+                f'[ -f {E0_PRIMED_CEN50_FLAG} ] && echo "E0_50=1" || echo "E0_50=0"; '
+                f'[ -f {E0_PRIMED_CEN114_FLAG} ] && echo "E0_114=1" || echo "E0_114=0"; '
                 f'if [ -d {LOCK_160_DIR} ] && kill -0 "$(cat {LOCK_160_DIR}/pid 2>/dev/null)" 2>/dev/null; then echo "LOCKED=1"; else echo "LOCKED=0"; fi; '
                 f'grep -q "^DisableCalFree=1" {DAT_5G_PATH} 2>/dev/null && echo "DCF=1" || echo "DCF=0"; '
                 f'cat {STATUS_160_FILE} 2>/dev/null || true; '
@@ -603,22 +741,56 @@ class WifiEngineeringService:
             self.last_base2 = info
             return info
 
+    def _prepare_e0_artifacts(self) -> str:
+        """Valida guarda composta N9/DLM/mt_wifi.ko e envia nx_precal_bridge.ko + LUT Identidade E0 para /tmp/.
+
+        Retorna string de parâmetros de símbolos do kernel (`a_put_dev=... ...`) ou `""` em caso de
+        incompatibilidade/indisponibilidade (permitindo fallback automático e seguro para T4).
+        """
+        try:
+            kmod_dir = Path(__file__).resolve().parent.parent.parent / "tools" / "nx_precal_kmod"
+            if not (kmod_dir / "precal_manager.py").is_file():
+                return ""
+            if str(kmod_dir) not in sys.path:
+                sys.path.insert(0, str(kmod_dir))
+            import precal_manager as pm
+
+            adapter = _PrecalSSHAdapter(self.ssh)
+            ident, abi, ko_path = pm.ensure_target_abi_and_ko(adapter, rebuild=False)
+            guard = pm.verify_n9_dlm_and_firmware(adapter, ident, abi)
+            if not guard.get("ok"):
+                logger.warning("Guarda E0 recusou firmware/DLM alvo (usando fallback T4): %s", guard)
+                return ""
+            syms = pm._resolve_kallsyms(adapter)
+            id_blob = pm.build_identity_dpd_blob(bytes(2048))
+            pm._upload_bytes_to_tmp(adapter, ko_path.read_bytes(), E0_REMOTE_KO_PATH)
+            pm._upload_bytes_to_tmp(adapter, id_blob, E0_REMOTE_BIN_PATH)
+            params = " ".join(f"{k}={v}" for k, v in syms.items())
+            logger.info("Artefatos E0 (LUT Identidade + Flatness Unitária) preparados em /tmp/ com guarda validada.")
+            return params
+        except Exception as exc:
+            logger.warning("Preparação E0 indisponível (usando fallback T4 legal): %s", exc)
+            return ""
+
     def _dispatch_apply_160_script(
         self,
         channel: int,
         force_reprime: bool = False,
         wait_cos: bool = False,
+        prefer_e0: bool = True,
     ) -> Dict[str, Any]:
         """Grava e dispara o script autônomo de calibração 160 MHz no roteador (sobrevive à queda do Wi-Fi)."""
         pre_md5 = ""
         if wait_cos:
             raw_md5 = self.ssh.run_shell(f"md5sum {DAT_5G_PATH} 2>/dev/null | awk '{{print $1}}'", timeout=8.0, retry=True)
             pre_md5 = re.sub(r"[^0-9a-fA-F]", "", raw_md5.strip())
+        e0_params = self._prepare_e0_artifacts() if prefer_e0 else ""
         script = build_apply_160_script(
             channel=channel,
             force_reprime=force_reprime,
             wait_cos=wait_cos,
             pre_dat_md5=pre_md5,
+            e0_params=e0_params,
         )
         eof = f"NX160_EOF_{uuid.uuid4().hex[:6]}"
         launch_cmd = (
@@ -633,7 +805,13 @@ class WifiEngineeringService:
         out = self.ssh.run_shell(launch_cmd, timeout=15.0)
         if "DISPATCH_160_OK" not in out:
             raise RuntimeError(f"Falha ao disparar script de calibração 160 MHz no roteador: {out.strip()}")
-        return {"dispatched": True, "channel": int(channel), "wait_cos": wait_cos, "force_reprime": force_reprime}
+        return {
+            "dispatched": True,
+            "channel": int(channel),
+            "wait_cos": wait_cos,
+            "force_reprime": force_reprime,
+            "calibration_mode": "E0" if e0_params else "T4",
+        }
 
     def _cancel_pending_160_script(self) -> None:
         try:
@@ -662,7 +840,7 @@ class WifiEngineeringService:
             if not reload_iface:
                 cleanup_cmd = (
                     f'if mount | grep -q "tmpfs on {MISC_RO_DIR}"; then umount {MISC_RO_DIR} 2>&1 || true; fi; '
-                    f"rm -rf {MISC_RO_BACKUP} {T4_PRIMED_FLAG} {T4_PRIMED_CEN50_FLAG} {T4_PRIMED_CEN114_FLAG} {DAT_5G_BASE} {STATUS_160_FILE}; "
+                    f"rm -rf {MISC_RO_BACKUP} {T4_PRIMED_FLAG} {T4_PRIMED_CEN50_FLAG} {T4_PRIMED_CEN114_FLAG} {E0_PRIMED_CEN50_FLAG} {E0_PRIMED_CEN114_FLAG} {E0_REMOTE_KO_PATH} {E0_REMOTE_BIN_PATH} {DAT_5G_BASE} {STATUS_160_FILE}; "
                     f"if grep -q '^DisableCalFree=' {DAT_5G_PATH} 2>/dev/null; then "
                     f"sed -i 's/^DisableCalFree=.*/DisableCalFree=0/' {DAT_5G_PATH}; fi; "
                     f"sed -i 's/^HT_TxStream=.*/HT_TxStream=4/' {DAT_5G_PATH} 2>/dev/null || true; "
@@ -770,17 +948,20 @@ class WifiEngineeringService:
                         raise RuntimeError(f"iwpriv rejeitou configuração 160 MHz: {out_clean}")
                 else:
                     ran_t4 = bool(force_reprime or not block_primed)
-                    self._dispatch_apply_160_script(
+                    disp = self._dispatch_apply_160_script(
                         channel=ch,
                         force_reprime=force_reprime,
                         wait_cos=wait_cos,
+                        prefer_e0=True,
                     )
+                    cal_mode = disp.get("calibration_mode", "T4")
                     dispatched = True
-                    out_clean = "DISPATCHED"
+                    out_clean = f"DISPATCHED_{cal_mode}"
                     self.last_base2 = {
                         **cur_b2,
                         "applying": True,
-                        "state": "WAITING_TR181" if wait_cos else ("PRIMING_T4" if ran_t4 else "APPLYING_160"),
+                        "calibration_mode": cal_mode,
+                        "state": "WAITING_TR181" if wait_cos else ("APPLYING_E0" if cal_mode == "E0" else ("PRIMING_T4" if ran_t4 else "APPLYING_160")),
                     }
             else:
                 out = self.ssh.run_shell(
@@ -915,6 +1096,10 @@ class WifiEngineeringService:
                 f'echo "__W_BASE2__"; '
                 f'mount | grep -q "tmpfs on {MISC_RO_DIR}" && echo "TMPFS=1" || echo "TMPFS=0"; '
                 f'[ -f {T4_PRIMED_FLAG} ] && echo "PRIMED=1" || echo "PRIMED=0"; '
+                f'[ -f {T4_PRIMED_CEN50_FLAG} ] && echo "PRIMED_50=1" || echo "PRIMED_50=0"; '
+                f'[ -f {T4_PRIMED_CEN114_FLAG} ] && echo "PRIMED_114=1" || echo "PRIMED_114=0"; '
+                f'[ -f {E0_PRIMED_CEN50_FLAG} ] && echo "E0_50=1" || echo "E0_50=0"; '
+                f'[ -f {E0_PRIMED_CEN114_FLAG} ] && echo "E0_114=1" || echo "E0_114=0"; '
                 f'if [ -d {LOCK_160_DIR} ] && kill -0 "$(cat {LOCK_160_DIR}/pid 2>/dev/null)" 2>/dev/null; then echo "LOCKED=1"; else echo "LOCKED=0"; fi; '
                 f'grep -q "^DisableCalFree=1" {DAT_5G_PATH} 2>/dev/null && echo "DCF=1" || echo "DCF=0"; '
                 f'cat {STATUS_160_FILE} 2>/dev/null || true; '
@@ -1327,10 +1512,16 @@ class WifiEngineeringService:
                 f'echo "T4_PRIMED=$([ -f "{T4_PRIMED_FLAG}" ] && echo 1 || echo 0)"; '
                 f'echo "T4_PRIMED_50=$([ -f "{T4_PRIMED_CEN50_FLAG}" ] && echo 1 || echo 0)"; '
                 f'echo "T4_PRIMED_114=$([ -f "{T4_PRIMED_CEN114_FLAG}" ] && echo 1 || echo 0)"; '
+                f'echo "E0_PRIMED_50=$([ -f "{E0_PRIMED_CEN50_FLAG}" ] && echo 1 || echo 0)"; '
+                f'echo "E0_PRIMED_114=$([ -f "{E0_PRIMED_CEN114_FLAG}" ] && echo 1 || echo 0)"; '
+                'echo "__D_HWREGS__"; '
+                'for a in 002456ac 8308e7a0 8309e7a0 820ea0f0 820ea0f8; do /usr/sbin/iwpriv rai0 mac $a 2>/dev/null | grep -i "mac:"; done; '
+                'echo "IRQ10_AFF=$(cat /proc/irq/10/smp_affinity 2>/dev/null)"; '
+                'echo "QDISC=$(tc qdisc show dev rai0 2>/dev/null | head -n 1)"; '
                 'echo "__D_STAT160__"; '
                 f'cat "{STATUS_160_FILE}" 2>/dev/null || true; '
                 'echo "__D_LOG160__"; '
-                f'tail -n 120 "{LOG_160_FILE}" 2>/dev/null || true; '
+                f'tail -n 400 "{LOG_160_FILE}" 2>/dev/null || true; '
                 'echo "__D_E2P_KEY__"; '
                 'for off in 52 62 190 196 197 198; do /usr/sbin/iwpriv rai0 e2p $off 2>/dev/null | grep -i "0x"; done; '
                 'echo "__D_E2P_DELTA__"; '
@@ -1342,7 +1533,9 @@ class WifiEngineeringService:
                 'echo "__D_DAT__"; '
                 f'cat "{DAT_5G_PATH}" 2>/dev/null || true; '
                 'echo "__D_DMESG__"; '
-                'dmesg 2>/dev/null | grep -iE "DfsSwitch|Bypass load DPD|MtCmdChannelSwitch|EDCCAInit|Phy_DectectPkt|T/RX stream|DfsCac|RDMode|FWCmdTimeout|assert|Error BandwWidth" | tail -n 120; '
+                'dmesg 2>/dev/null | grep -iE "DfsSwitch|Bypass load DPD|Directly apply|DPD: SwMode|E0_UNLOCK|E0_ABORT|MtCmdChannelSwitch|MtCmdSetTxRxPath|EDCCAInit|Phy_DectectPkt|T/RX stream|DfsCac|RDMode|FWCmdTimeout|AutoRate|TxBf|nx_precal|assert|Error BandwWidth" | tail -n 500; '
+                'echo "__D_DMESG_TAIL__"; '
+                'dmesg 2>/dev/null | tail -n 250; '
                 'echo "__D_END__"'
             )
             raw_sys = self.ssh.run_shell(sys_shell, timeout=22.0, retry=True)
@@ -1402,7 +1595,19 @@ class WifiEngineeringService:
             lan_speed_result: Optional[Dict[str, Any]] = None
             http_load_result: Optional[Dict[str, Any]] = None
             stainfo_raw = ""
+            stainfo_samples_raw: List[str] = []
 
+            def _read_perf_snap() -> Dict[str, Any]:
+                out_p = self.ssh.run_shell(
+                    "echo '__P_STAT__'; head -n 5 /proc/stat; "
+                    "echo '__P_IRQ__'; grep '0000:01:00.0' /proc/interrupts 2>/dev/null || true; "
+                    "echo '__P_DROP__'; cat /sys/class/net/rai0/statistics/tx_dropped /sys/class/net/rai0/statistics/tx_packets 2>/dev/null || true",
+                    timeout=8.0,
+                    retry=True,
+                )
+                return _parse_router_perf_snap(out_p)
+
+            perf_pre = _read_perf_snap()
             if use_lan_speedtest:
                 def _ssh_exec(cmd: str, timeout: float = 10.0) -> str:
                     return self.ssh.run_shell(cmd, timeout=timeout, retry=True)
@@ -1414,18 +1619,21 @@ class WifiEngineeringService:
                     stat_pre_raw = self.ssh.run_shell("/usr/sbin/iwpriv rai0 stat 2>&1", timeout=8.0, retry=True)
                     stat_pre = parse_iwpriv_stat(stat_pre_raw)
                     cpu_pre = self._read_cpu_jiffies()
+                    perf_pre = _read_perf_snap()
 
                     burst = speedtest_service.run_tcp_burst(
                         self.ssh.host,
                         speedtest_service.DEFAULT_SPEEDD_PORT,
                         "dl",
                         secs=secs,
-                        streams=4,
-                        on_midpoint=lambda: self._dmesg_after_mark(
+                        streams=8,
+                        on_sample=lambda: self._dmesg_after_mark(
                             "/usr/sbin/iwpriv rai0 show stainfo >/dev/null 2>&1", tail_lines=160, wait_s=0.2
                         ),
+                        sample_interval=1.0,
                     )
-                    stainfo_raw = burst.get("midpoint") if isinstance(burst.get("midpoint"), str) else ""
+                    stainfo_samples_raw = [s for s in (burst.get("samples") or []) if isinstance(s, str)]
+                    stainfo_raw = burst.get("midpoint") if isinstance(burst.get("midpoint"), str) else (stainfo_samples_raw[-1] if stainfo_samples_raw else "")
                     lan_speed_result = {
                         "ping": ping_res,
                         "streams": burst["streams"],
@@ -1437,6 +1645,7 @@ class WifiEngineeringService:
                     stat_post_raw = self.ssh.run_shell("/usr/sbin/iwpriv rai0 stat 2>&1", timeout=8.0, retry=True)
                     stat_post = parse_iwpriv_stat(stat_post_raw)
                     cpu_post = self._read_cpu_jiffies()
+                    perf_post = _read_perf_snap()
                 finally:
                     speedtest_service.stop_speedd(_ssh_exec)
             else:
@@ -1447,23 +1656,51 @@ class WifiEngineeringService:
                 if secs > 0:
                     if clean_url:
                         http_load_result, stainfo_raw = self._run_http_load_and_sample_sta(clean_url, secs)
+                        if stainfo_raw:
+                            stainfo_samples_raw = [stainfo_raw]
                     else:
-                        half = max(0.5, secs / 2.0)
-                        time.sleep(half)
-                        stainfo_raw = self._dmesg_after_mark(
-                            "/usr/sbin/iwpriv rai0 show stainfo >/dev/null 2>&1", tail_lines=160, wait_s=0.2
-                        )
-                        time.sleep(max(0.5, secs - half))
+                        deadline_p = time.perf_counter() + float(secs)
+                        while time.perf_counter() < deadline_p:
+                            step_s = min(1.5, max(0.3, deadline_p - time.perf_counter()))
+                            time.sleep(step_s)
+                            s_raw = self._dmesg_after_mark(
+                                "/usr/sbin/iwpriv rai0 show stainfo >/dev/null 2>&1", tail_lines=160, wait_s=0.2
+                            )
+                            if s_raw:
+                                stainfo_samples_raw.append(s_raw)
+                        stainfo_raw = stainfo_samples_raw[len(stainfo_samples_raw) // 2] if stainfo_samples_raw else ""
                 else:
                     stainfo_raw = self._dmesg_after_mark(
                         "/usr/sbin/iwpriv rai0 show stainfo >/dev/null 2>&1", tail_lines=160, wait_s=0.2
                     )
+                    if stainfo_raw:
+                        stainfo_samples_raw = [stainfo_raw]
 
                 stat_post_raw = self.ssh.run_shell("/usr/sbin/iwpriv rai0 stat 2>&1", timeout=8.0, retry=True)
                 stat_post = parse_iwpriv_stat(stat_post_raw)
                 cpu_post = self._read_cpu_jiffies()
+                perf_post = _read_perf_snap()
 
             sta_clients = parse_stainfo_5g(stainfo_raw, redact_mac=redact_mac)
+            mcs_timeline: List[Dict[str, Any]] = []
+            mcs_histogram: Dict[str, int] = {}
+            for s_idx, s_raw in enumerate(stainfo_samples_raw):
+                parsed_s = parse_stainfo_5g(s_raw, redact_mac=redact_mac)
+                if parsed_s:
+                    # Seleciona o cliente mais ativo (maior PHY TX) ou o primeiro listado
+                    top = max(parsed_s, key=lambda c: c.get("tx_phy_mbps") or 0)
+                    mcs_k = f"{top.get('tx_bw')}:{top.get('tx_mcs')}"
+                    mcs_histogram[mcs_k] = mcs_histogram.get(mcs_k, 0) + 1
+                    mcs_timeline.append({
+                        "sample": s_idx + 1,
+                        "tx_bw": top.get("tx_bw"),
+                        "tx_mcs": top.get("tx_mcs"),
+                        "tx_phy_mbps": top.get("tx_phy_mbps"),
+                        "rssi_chains": top.get("rssi_chains"),
+                    })
+            local_client_wifi = _read_local_host_wifi_info(redact_ssid=redact_ssid, redact_mac=redact_mac)
+            hw_regs = _parse_hwregs_block(_sec("HWREGS"))
+            perf_delta = _diff_router_perf_snap(perf_pre, perf_post)
             amsdu_raw = self._dmesg_after_mark("/usr/sbin/iwpriv rai0 show amsduinfo >/dev/null 2>&1", tail_lines=120)
             bainfo_raw = self._dmesg_after_mark("/usr/sbin/iwpriv rai0 show bainfo >/dev/null 2>&1", tail_lines=160)
             amsdu_parsed = parse_amsduinfo(amsdu_raw)
@@ -1508,7 +1745,13 @@ class WifiEngineeringService:
                 "delta_rx_crc": d_rx_crc,
                 "delta_rx_per_pct": d_rx_per,
                 "cpu_busy_pct": _calc_cpu_busy_pct(cpu_pre, cpu_post),
+                "cpu_per_core": perf_delta.get("cpu_per_core"),
+                "irq10_delta": perf_delta.get("irq10_delta"),
+                "rai0_tx_dropped_delta": perf_delta.get("rai0_tx_dropped_delta"),
                 "bytes_per_mpdu": bytes_per_mpdu,
+                "mcs_samples_count": len(mcs_timeline),
+                "mcs_histogram": mcs_histogram,
+                "mcs_timeline": mcs_timeline,
                 "lan_speedtest": lan_speed_result,
                 "http_load": http_load_result,
             }
@@ -1516,8 +1759,11 @@ class WifiEngineeringService:
             base2_st = self.read_base2_status()
             guard_st = self.get_guard_status()
 
+            e0_primed_blocks = [
+                b for b, tag in ((50, "E0_PRIMED_50=1"), (114, "E0_PRIMED_114=1")) if tag in _sec("MD5")
+            ]
             bundle: Dict[str, Any] = {
-                "schema_version": 1,
+                "schema_version": 2,
                 "generated_at_utc": ts_utc.isoformat(),
                 "filename": filename,
                 "privacy": {
@@ -1535,13 +1781,17 @@ class WifiEngineeringService:
                     "hwnat_raw": _sec("HNAT"),
                     "misc_ro_mount": _sec("MNT"),
                     "eeprom_md5": _sec("MD5"),
-                    "t4_primed": "T4_PRIMED=1" in _sec("MD5"),
+                    "calibration_mode": "E0" if e0_primed_blocks else ("T4" if "T4_PRIMED=1" in _sec("MD5") else "NONE"),
+                    "e0_primed": bool(e0_primed_blocks),
+                    "e0_primed_blocks": e0_primed_blocks,
+                    "t4_primed": ("T4_PRIMED=1" in _sec("MD5")) or bool(e0_primed_blocks),
                     "t4_primed_blocks": [
                         b for b, tag in ((50, "T4_PRIMED_50=1"), (114, "T4_PRIMED_114=1")) if tag in _sec("MD5")
                     ],
                     "script_status_160": _sec("STAT160"),
-                    "script_log_160_tail": _sec("LOG160").splitlines()[-60:],
+                    "script_log_160_tail": _sec("LOG160").splitlines(),
                     "e2p_key_regs": e2p_key,
+                    "hw_regs": hw_regs,
                     "e2p_rf_tables": e2p_rf_tables,
                     "dat_5g_sanitized": dat_sanitized,
                 },
@@ -1552,6 +1802,7 @@ class WifiEngineeringService:
                     "guard_160": guard_st,
                     "mec_amsdu_thresholds": mec_lines,
                     "dmesg_filtered": _sec("DMESG").splitlines(),
+                    "dmesg_raw_tail": _sec("DMESG_TAIL").splitlines(),
                 },
                 "spectrum_and_mib": {
                     "site_survey_5g": survey_data,
@@ -1560,6 +1811,7 @@ class WifiEngineeringService:
                 "clients_and_load": {
                     "stat_post": {k: v for k, v in stat_post.items() if k != "raw"},
                     "load_window": load_window,
+                    "local_client_wifi": local_client_wifi,
                     "sta_clients": sta_clients,
                     "amsdu_counters": amsdu_parsed,
                     "wtbl": wtbl_entries,
@@ -1567,7 +1819,7 @@ class WifiEngineeringService:
                         _redact_macs_in_text(ln) if redact_mac else ln
                         for ln in bainfo_raw.splitlines()
                         if any(k in ln for k in ("Aid =", "BAWinSize", "Originator", "Recipient", "drop("))
-                    ][:40],
+                    ][:150],
                 },
                 "errors": errors,
             }
@@ -1671,7 +1923,7 @@ def parse_e2p_dump(raw: str) -> Dict[str, str]:
 
 def parse_stainfo_5g(raw: str, redact_mac: bool = False) -> List[Dict[str, Any]]:
     clients: List[Dict[str, Any]] = []
-    # Ex: 8c:1d:96:0a:38:ae STA   1    1  0  0  1  3  -31/-40/-103/-99  HE_SU/HE_SU 160M/160M2S-M9/2S-M8 0.8us/0.8us 0/0 480 1921/1729 0,0,0%
+    # Ex: aa:bb:cc:dd:ee:ff STA   1    1  0  0  1  3  -31/-40/-103/-99  HE_SU/HE_SU 160M/160M2S-M9/2S-M8 0.8us/0.8us 0/0 480 1921/1729 0,0,0%
     pat = re.compile(
         r"([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})\s+\S+\s+(\d+)\s+(\d+)\s+\d+\s+\d+\s+\d+\s+\d+\s+"
         r"(-?\d+/-?\d+(?:/-?\d+)*)\s+(\S+)\s+(\d+M/\d+M)\s*(\S+)\s+(\S+)\s+\S+\s+\d+\s+(\d+/\d+)"
@@ -1779,6 +2031,111 @@ def _calc_cpu_busy_pct(pre: List[int], post: List[int]) -> Optional[float]:
     return round(100.0 * (dt - di) / dt, 1) if dt > 0 else None
 
 
+def _parse_router_perf_snap(raw: str) -> Dict[str, Any]:
+    def _psec(tag: str) -> str:
+        m = re.search(rf"__P_{tag}__\s*(.*?)(?=__P_[A-Z]+__|$)", raw or "", re.S)
+        return m.group(1).strip() if m else ""
+
+    cpus: Dict[str, List[int]] = {}
+    for ln in _psec("STAT").splitlines():
+        m = re.match(r"^(cpu\d+)\s+(.*)$", ln.strip())
+        if m:
+            cpus[m.group(1)] = [int(x) for x in m.group(2).split() if x.isdigit()]
+    irq10 = [0, 0, 0, 0]
+    for ln in _psec("IRQ").splitlines():
+        if "0000:01:00.0" in ln:
+            parts = ln.split()
+            if len(parts) >= 5 and all(p.isdigit() for p in parts[1:5]):
+                irq10 = [int(p) for p in parts[1:5]]
+    drops = [int(x) for x in _psec("DROP").split() if x.isdigit()]
+    return {"cpus": cpus, "irq10": irq10, "tx_dropped": drops[0] if drops else None}
+
+
+def _diff_router_perf_snap(pre: Dict[str, Any], post: Dict[str, Any]) -> Dict[str, Any]:
+    per_core: Dict[str, Dict[str, float]] = {}
+    for k, a in (pre.get("cpus") or {}).items():
+        b = (post.get("cpus") or {}).get(k)
+        if not b or len(a) < 7 or len(b) < 7:
+            continue
+        d = [b[i] - a[i] for i in range(min(len(a), len(b)))]
+        tot = sum(d) or 1
+        per_core[k] = {
+            "busy_pct": round(100.0 * (tot - d[3] - d[4]) / tot, 1),
+            "sys_pct": round(100.0 * d[2] / tot, 1),
+            "sirq_pct": round(100.0 * d[6] / tot, 1),
+        }
+    i0, i1 = pre.get("irq10") or [0, 0, 0, 0], post.get("irq10") or [0, 0, 0, 0]
+    irq_delta = [i1[i] - i0[i] for i in range(4)]
+    d0, d1 = pre.get("tx_dropped"), post.get("tx_dropped")
+    drop_delta = (d1 - d0) if (d0 is not None and d1 is not None and d1 >= d0) else None
+    return {"cpu_per_core": per_core, "irq10_delta": irq_delta, "rai0_tx_dropped_delta": drop_delta}
+
+
+def _parse_hwregs_block(raw: str) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for m in re.finditer(r"mac:\[0x([0-9a-fA-F]+)\]:([0-9a-fA-F]{8})", raw or ""):
+        out[f"0x{m.group(1).lower().zfill(8)}"] = f"0x{m.group(2).lower()}"
+    m_aff = re.search(r"IRQ10_AFF=(\S+)", raw or "")
+    if m_aff:
+        out["irq10_smp_affinity"] = m_aff.group(1)
+    m_qd = re.search(r"QDISC=(.+)", raw or "")
+    if m_qd:
+        out["rai0_qdisc"] = m_qd.group(1).strip()
+    return out
+
+
+def _read_local_host_wifi_info(redact_ssid: bool = False, redact_mac: bool = False) -> Dict[str, Any]:
+    """Lê RSSI/taxa do lado do cliente local (Windows `netsh wlan show interfaces`) sem gravar nada."""
+    if os.name != "nt":
+        return {"supported": False}
+    try:
+        out = subprocess.check_output(
+            ["netsh", "wlan", "show", "interfaces"],
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="oem",
+            errors="replace",
+            timeout=4,
+        )
+    except Exception:
+        return {"supported": True, "connected": False}
+    res: Dict[str, Any] = {"supported": True, "connected": False}
+    for ln in out.splitlines():
+        if ":" not in ln:
+            continue
+        k, v = ln.split(":", 1)
+        kl, vl = k.strip().lower(), v.strip()
+        if kl in ("estado", "state"):
+            res["connected"] = ("conectado" in vl.lower() and "desconectado" not in vl.lower()) or (
+                "connected" in vl.lower() and "disconnected" not in vl.lower()
+            )
+        elif kl == "ssid":
+            res["ssid"] = _mask_ssid(vl) if redact_ssid else vl
+        elif kl in ("bssid", "bssid do ap", "ap bssid"):
+            res["bssid"] = _mask_mac(vl.lower()) if redact_mac else vl.lower()
+        elif kl in ("canal", "channel"):
+            m = re.search(r"\d+", vl)
+            if m:
+                res["channel"] = int(m.group(0))
+        elif kl in ("sinal", "signal"):
+            m = re.search(r"(\d+)\s*%", vl)
+            if m:
+                res["signal_pct"] = int(m.group(1))
+        elif kl == "rssi":
+            m = re.search(r"-?\d+", vl)
+            if m:
+                res["rssi_dbm"] = int(m.group(0))
+        elif "recep" in kl or "receive rate" in kl:
+            m = re.search(r"[\d.]+", vl.replace(",", "."))
+            if m:
+                res["rx_mbps"] = float(m.group(0))
+        elif "transmiss" in kl or "transmit rate" in kl:
+            m = re.search(r"[\d.]+", vl.replace(",", "."))
+            if m:
+                res["tx_mbps"] = float(m.group(0))
+    return res
+
+
 def build_wifi_diag_hints(bundle: Dict[str, Any]) -> List[str]:
     """Gera pistas automáticas imediatas a partir dos dados coletados (útil para triagem rápida)."""
     hints: List[str] = []
@@ -1793,14 +2150,34 @@ def build_wifi_diag_hints(bundle: Dict[str, Any]) -> List[str]:
     if not d5.get("is_160mhz"):
         hints.append(f"Rádio 5 GHz NÃO está em 160 MHz (BW atual: {d5.get('bw') or 'desconhecido'}).")
     if d5.get("is_160mhz") and not se.get("t4_primed"):
-        hints.append("Primer T4 não consta como executado neste boot (/tmp/nx620v_160_t4_primed ausente) — SRAM N9 pode estar descalibrada.")
+        hints.append("Destravamento E0/T4 não consta como executado neste boot — SRAM N9 pode estar descalibrada.")
     elif d5.get("is_160mhz") and d5.get("cen_ch") in (50, 114):
-        primed_blks = se.get("t4_primed_blocks") or []
+        primed_blks = list(set((se.get("t4_primed_blocks") or []) + (se.get("e0_primed_blocks") or [])))
         if primed_blks and d5["cen_ch"] not in primed_blks:
             hints.append(
-                f"Bloco 160 MHz atual (cen={d5['cen_ch']}) ainda não passou pelo primer T4 dedicado "
-                f"(blocos calibrados: {primed_blks}) — reaplicar 160 MHz neste bloco pode ganhar +70 Mbps e reduzir o PER."
+                f"Bloco 160 MHz atual (cen={d5['cen_ch']}) ainda não foi calibrado via E0/T4 "
+                f"(blocos calibrados: {primed_blks}) — reaplicar 160 MHz neste bloco estabiliza o enlace."
             )
+    if d5.get("is_160mhz") and (d5.get("channel") or 0) >= 100 and (lw.get("delta_tx_per_pct") or 0) > 5.0:
+        hints.append("Canal DFS >= 100 (cen114) pode pular calibração de TX durante o CAC — recomenda-se usar o padrão CH 36 (cen50).")
+    lcli = cl.get("local_client_wifi") or {}
+    if lcli.get("connected") and isinstance(lcli.get("rssi_dbm"), int) and lcli["rssi_dbm"] > -25:
+        hints.append(
+            f"Cliente muito próximo do roteador (RSSI cliente = {lcli['rssi_dbm']} dBm > -25 dBm) — "
+            "risco de saturação do receptor em 1024-QAM; afaste para >= 80 cm."
+        )
+    for sta in cl.get("sta_clients", []):
+        rparts = [int(x) for x in str(sta.get("rssi_chains") or "").split("/") if re.fullmatch(r"-?\d+", x)]
+        if len(rparts) >= 2 and abs(rparts[0] - rparts[1]) >= 8:
+            hints.append(
+                f"Desbalanceamento MIMO de {abs(rparts[0] - rparts[1])} dB nas cadeias primárias ({rparts[0]}/{rparts[1]} dBm) "
+                "para o cliente — ajustar a orientação física do modem/cliente melhora significativamente o PER em 160 MHz."
+            )
+            break
+    cpc = lw.get("cpu_per_core") or {}
+    c3 = cpc.get("cpu3") or {}
+    if isinstance(c3.get("sirq_pct"), (int, float)) and c3["sirq_pct"] >= 85.0:
+        hints.append(f"CPU3 (IRQ Wi-Fi) perto da saturação ({c3['sirq_pct']}% sirq) — teto local do host MT6890 no Speedtest LAN.")
     e197 = e2p.get("0x0197", "")
     if d5.get("is_160mhz") and e197 and not e197.endswith("00"):
         hints.append(f"eTSSI ainda ativo (e2p 0x0197={e197}) — pode causar oscilação de ganho/PER alto em 160 MHz.")

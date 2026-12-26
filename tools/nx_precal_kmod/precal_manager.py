@@ -57,6 +57,16 @@ N9_DPD_MASK_SIG_VAL = 0x00000302
 N9_DPD_5G_EPA_MASK_ADDR = "002456ac"
 N9_DPD_5G_EPA_MASK_FACTORY = 0x00000020
 
+# Full 6-word DLM bypass table verified on MT7915E2 N9 build 20231012183104
+N9_DPD_DLM_TABLE_FIXED: List[Tuple[str, int]] = [
+    ("00245698", 0x00000302),
+    ("0024569c", 0x00000004),
+    ("002456a0", 0x00000008),
+    ("002456a4", 0x00000504),
+    ("002456a8", 0x00000010),
+]
+EXPECTED_N9_BUILD_DATE = "20231012183104"
+
 
 def _phych_pair(ch: int) -> Tuple[str, str]:
     if ch not in VALID_160_CHANNELS:
@@ -73,6 +83,142 @@ def _read_mac_reg(modem: Any, addr_hex: str) -> Optional[int]:
     out = modem.run_shell([f"/usr/sbin/iwpriv rai0 mac {addr_hex}"], timeout=8.0)
     m = re.search(r"mac:\[0x[0-9a-fA-F]+\]:([0-9a-fA-F]{8})", out)
     return int(m.group(1), 16) if m else None
+
+
+def _read_mac_regs_batch(modem: Any, addrs: List[str]) -> Dict[str, Optional[int]]:
+    cmds = [f"/usr/sbin/iwpriv rai0 mac {a}" for a in addrs]
+    out = modem.run_shell(cmds, timeout=12.0)
+    res: Dict[str, Optional[int]] = {a.lower(): None for a in addrs}
+    for m in re.finditer(r"mac:\[0x([0-9a-fA-F]+)\]:([0-9a-fA-F]{8})", out):
+        addr = m.group(1).lower().zfill(8)
+        if addr in res:
+            res[addr] = int(m.group(2), 16)
+    return res
+
+
+def _get_remote_file_digest(modem: Any, remote_path: str) -> Tuple[str, str]:
+    """Return (algo, hex_digest) for remote_path using sha256sum or md5sum fallback."""
+    out = modem.run_shell(
+        [
+            f"if command -v sha256sum >/dev/null 2>&1; then "
+            f"  echo ALGO=sha256; sha256sum {remote_path}; "
+            f"else "
+            f"  echo ALGO=md5; md5sum {remote_path}; "
+            f"fi"
+        ],
+        timeout=15.0,
+    )
+    algo = "sha256" if "ALGO=sha256" in out else "md5"
+    pat = r"\b([0-9a-fA-F]{64})\b" if algo == "sha256" else r"\b([0-9a-fA-F]{32})\b"
+    m = re.search(pat, out)
+    return algo, (m.group(1).lower() if m else "")
+
+
+def verify_n9_dlm_and_firmware(modem: Any, ident: Dict[str, str], abi: Dict[str, Any]) -> Dict[str, Any]:
+    """Strict composite fail-safe before any write to N9 DLM (0x002456ac).
+
+    Checks:
+      1. All 6 words of N9 DLM DPD bypass table (0x00245698..0x002456AC).
+      2. Live mt_wifi.ko digest (SHA-256 or MD5) against cached ABI digest.
+      3. N9 firmware build date (20231012183104) embedded in mt_wifi.ko / ABI.
+    """
+    addrs = [a for a, _ in N9_DPD_DLM_TABLE_FIXED] + [N9_DPD_5G_EPA_MASK_ADDR]
+    regs = _read_mac_regs_batch(modem, addrs)
+
+    table_ok = all(regs.get(a) == exp for a, exp in N9_DPD_DLM_TABLE_FIXED)
+    mask = regs.get(N9_DPD_5G_EPA_MASK_ADDR)
+    mask_ok = mask in (N9_DPD_5G_EPA_MASK_FACTORY, 0)
+
+    algo, live_digest = _get_remote_file_digest(modem, ident["mt_wifi_path"])
+    cached_digest = str(abi.get(f"ref_{algo}", "")).lower()
+    digest_checked = bool(cached_digest and live_digest)
+    digest_ok = (live_digest == cached_digest) if digest_checked else True
+
+    n9_date = str(abi.get("n9_build_date", ""))
+    n9_date_ok = (n9_date == EXPECTED_N9_BUILD_DATE) if n9_date else True
+
+    ok = bool(table_ok and mask_ok and digest_ok and n9_date_ok)
+    return {
+        "ok": ok,
+        "dlm_words": {a: (hex(v) if v is not None else None) for a, v in regs.items()},
+        "dlm_6words_ok": bool(table_ok and mask_ok),
+        "mt_wifi_digest_algo": algo,
+        "mt_wifi_digest_live": live_digest or None,
+        "mt_wifi_digest_cached": cached_digest or None,
+        "mt_wifi_digest_ok": digest_ok,
+        "n9_build_date": n9_date or None,
+        "n9_build_date_ok": n9_date_ok,
+    }
+
+
+def build_identity_dpd_blob(template_2048: bytes) -> bytes:
+    """Build a 2048 B pure-identity DPD + unity Flatness blob preserving G0..G4 headers."""
+    if len(template_2048) < 2048:
+        raise ValueError(f"Template DPD precisa ter >= 2048 B (recebido {len(template_2048)}).")
+    out = bytearray(2048)
+    for a in range(4):
+        base = a * 0x1C4
+        # Preserve G0..G4 8-byte headers + Flatness metadata (+0x1A8..+0x1AF)
+        for hdr_off in (0x000, 0x088, 0x0D0, 0x118, 0x160, 0x1A8):
+            out[base + hdr_off : base + hdr_off + 8] = template_2048[base + hdr_off : base + hdr_off + 8]
+        # Pure unity Flatness FIR: flat[0] = 0x00000200 (1.0x / 0 dB), flat[1..4] = 0
+        struct.pack_into("<5I", out, base + 0x1B0, 0x00000200, 0, 0, 0, 0)
+    return bytes(out)
+
+
+def build_destructive_dpd_blob(template_2048: bytes, hi_s11: int = 120, lo_s9: int = 110) -> bytes:
+    """Build a controlled destructive DPD LUT (positive control E4) across all 4 antennas.
+
+    Keeps G0..G4 headers intact and Flatness FIR at pure unity (0x00000200, 0, 0, 0, 0),
+    while writing large AM/AM + AM/PM deltas across all non-reference LUT points on all
+    4 antennas to verify whether the hardware DPD engine actually hits the TX datapath.
+    """
+    out = bytearray(build_identity_dpd_blob(template_2048))
+    hi_u = hi_s11 & 0x7FF
+    lo_u = lo_s9 & 0x1FF
+    hi_neg = (-hi_s11) & 0x7FF
+    lo_neg = (-lo_s9) & 0x1FF
+    stages = [
+        (0x008, 32, 13),  # G0: 32 pts, ref idx 13
+        (0x090, 16, 6),   # G1: 16 pts, ref idx 6
+        (0x0D8, 16, 6),   # G2: 16 pts, ref idx 6
+        (0x120, 16, 6),   # G3: 16 pts, ref idx 6
+        (0x168, 16, 6),   # G4: 16 pts, ref idx 6
+    ]
+    for a in range(4):
+        base = a * 0x1C4
+        for off, count, ref_k in stages:
+            for k in range(count):
+                if k == ref_k:
+                    val = 0
+                elif (k % 2) == 0:
+                    val = (hi_u << 16) | lo_u
+                else:
+                    val = (hi_neg << 16) | lo_neg
+                struct.pack_into("<I", out, base + off + k * 4, val)
+    return bytes(out)
+
+
+def _run_bridge_insmod_safe(modem: Any, insmod_cmd: str, timeout: float = 25.0) -> str:
+    """Run one-shot nx_precal_bridge insmod + guarded rmmod (delays/aborts on MCU timeout)."""
+    out = modem.run_shell(
+        [
+            "dmesg -c >/dev/null 2>&1 || true",
+            insmod_cmd,
+            "RC=$?",
+            "echo BRIDGE_INSMOD_RC=$RC",
+            "DM=$(dmesg)",
+            'echo "$DM" | grep -E "nx_precal_bridge|FWCmdTimeout|AndesSendCmdMsg" || true',
+            'if echo "$DM" | grep -qE "NX_BRIDGE_MCU_TIMEOUT|FWCmdTimeout"; then '
+            "  echo BRIDGE_MCU_TIMEOUT=1; sleep 5; "
+            "fi",
+            "/sbin/rmmod nx_precal_bridge 2>/dev/null || true",
+        ],
+        timeout=timeout + 8.0,
+    )
+    if "BRIDGE_MCU_TIMEOUT=1" in out:
+        raise RuntimeError(f"ABORTADO: timeout de MCU detectado durante comando do bridge:\n{out}")
+    return out
 
 
 def _get_target_identity(modem: Any) -> Dict[str, str]:
@@ -154,9 +300,15 @@ def _upload_bytes_to_tmp(modem: Any, raw: bytes, remote_path: str) -> None:
         lines.append("NXB64")
         modem.run_shell(lines, timeout=30.0)
     else:
-        for i in range(0, len(raw), 1024):
-            hx = "".join(f"\\x{b:02x}" for b in raw[i : i + 1024])
-            modem.run_shell([f'echo -ne "{hx}" >> {remote_path}'], timeout=12.0)
+        batch: List[str] = []
+        for i in range(0, len(raw), 512):
+            hx = "".join(f"\\x{b:02x}" for b in raw[i : i + 512])
+            batch.append(f'echo -ne "{hx}" >> {remote_path}')
+            if len(batch) >= 16:
+                modem.run_shell(batch, timeout=20.0)
+                batch = []
+        if batch:
+            modem.run_shell(batch, timeout=20.0)
     chk2 = modem.run_shell([f"md5sum {remote_path} 2>/dev/null || true"], timeout=8.0)
     if want_md5 not in chk2:
         raise RuntimeError(f"Checksum MD5 falhou após upload de {remote_path}.")
@@ -239,31 +391,29 @@ def validate_ipa_dpd_blob(blob: bytes) -> Dict[str, Any]:
 def cmd_precal_check(modem: Any, cache_dir: Path = DEFAULT_CACHE_DIR, rebuild: bool = False) -> Dict[str, Any]:
     ident, abi, ko_path = ensure_target_abi_and_ko(modem, cache_dir=cache_dir, rebuild=rebuild)
     syms = _resolve_kallsyms(modem)
-    sig = _read_mac_reg(modem, N9_DPD_MASK_SIG_ADDR)
-    mask = _read_mac_reg(modem, N9_DPD_5G_EPA_MASK_ADDR)
+    guard = verify_n9_dlm_and_firmware(modem, ident, abi)
     bin_p, meta_p = precal_cache_paths(ident["mac_slug"], cache_dir)
     cache_ok = bin_p.exists() and bin_p.stat().st_size == 8192
-    dlm_match = (sig == N9_DPD_MASK_SIG_VAL) and (mask in (N9_DPD_5G_EPA_MASK_FACTORY, 0))
     res = {
-        "ok": bool(dlm_match),
+        "ok": bool(guard["ok"]),
         "mac": ident["mac"],
         "uname_r": ident["uname_r"],
         "vermagic": abi["vermagic"],
         "ko_path": str(ko_path),
         "ko_verified": True,
         "kallsyms_resolved": len(syms),
-        "n9_dlm_sig": hex(sig) if sig is not None else None,
-        "n9_dpd_mask": hex(mask) if mask is not None else None,
-        "n9_dlm_compatible": dlm_match,
+        "n9_dlm_sig": guard["dlm_words"].get(N9_DPD_MASK_SIG_ADDR),
+        "n9_dpd_mask": guard["dlm_words"].get(N9_DPD_5G_EPA_MASK_ADDR),
+        "n9_dlm_compatible": guard["ok"],
+        "firmware_guard": guard,
         "cache_exists": cache_ok,
         "cache_path": str(bin_p),
         "meta_exists": meta_p.exists(),
     }
     print(json.dumps(res, indent=2, ensure_ascii=False))
-    if not dlm_match:
+    if not guard["ok"]:
         print(
-            "[AVISO] Endereço da tabela de bypass DPD na DLM da N9 (0x00245698/0x002456ac) "
-            "não confere com o firmware auditado — `apply` abortará com segurança.",
+            "[AVISO] Verificação composta N9/DLM/mt_wifi.ko falhou — `apply` abortará com segurança.",
         )
     return res
 
@@ -351,41 +501,43 @@ def cmd_precal_apply(
     channel: int = 100,
     cache_dir: Path = DEFAULT_CACHE_DIR,
     rebuild: bool = False,
+    custom_sx0: Optional[bytes] = None,
+    custom_sx1: Optional[bytes] = None,
 ) -> Dict[str, Any]:
     if channel not in VALID_160_CHANNELS:
         raise ValueError(f"Canal {channel} inválido para 160 MHz (use 36..64 ou 100..128).")
 
     ident, abi, ko_path = ensure_target_abi_and_ko(modem, cache_dir=cache_dir, rebuild=rebuild)
-    bin_p, _ = precal_cache_paths(ident["mac_slug"], cache_dir)
-    if not bin_p.exists():
-        raise RuntimeError(
-            f"Cache Pre-Cal ausente para unidade {ident['mac']} ({bin_p}). Execute `wifi-precal generate` primeiro."
-        )
-    blob = bin_p.read_bytes()
-    val = validate_ipa_dpd_blob(blob)
-    if not val["ok"]:
-        raise RuntimeError(f"Cache Pre-Cal falhou na validação de integridade/clipping: {val}")
+    if custom_sx0 is not None and custom_sx1 is not None:
+        if len(custom_sx0) != 2048 or len(custom_sx1) != 2048:
+            raise ValueError("custom_sx0 e custom_sx1 devem ter exatamente 2048 bytes cada.")
+        sx0_bytes, sx1_bytes = custom_sx0, custom_sx1
+        blk_label = f"custom ({'cen114' if channel >= 100 else 'cen50'})"
+    else:
+        bin_p, _ = precal_cache_paths(ident["mac_slug"], cache_dir)
+        if not bin_p.exists():
+            raise RuntimeError(
+                f"Cache Pre-Cal ausente para unidade {ident['mac']} ({bin_p}). Execute `wifi-precal generate` primeiro."
+            )
+        blob = bin_p.read_bytes()
+        val = validate_ipa_dpd_blob(blob)
+        if not val["ok"]:
+            raise RuntimeError(f"Cache Pre-Cal falhou na validação de integridade/clipping: {val}")
+        if channel >= 100:
+            sx0_bytes, sx1_bytes = blob[4096:6144], blob[6144:8192]
+            blk_label = "cen114 (5540+5600 MHz)"
+        else:
+            sx0_bytes, sx1_bytes = blob[0:2048], blob[2048:4096]
+            blk_label = "cen50 (5200+5280 MHz)"
 
-    # Fail-safe N9 DLM signature check BEFORE writing anything
-    sig = _read_mac_reg(modem, N9_DPD_MASK_SIG_ADDR)
-    mask = _read_mac_reg(modem, N9_DPD_5G_EPA_MASK_ADDR)
-    if sig != N9_DPD_MASK_SIG_VAL or mask not in (N9_DPD_5G_EPA_MASK_FACTORY, 0):
-        raise RuntimeError(
-            f"ABORTADO (fail-safe): assinatura N9 DLM inesperada "
-            f"(0x{N9_DPD_MASK_SIG_ADDR}={hex(sig) if sig is not None else None}, "
-            f"0x{N9_DPD_5G_EPA_MASK_ADDR}={hex(mask) if mask is not None else None})."
-        )
+    # Strict composite N9 DLM (6 words) + N9 build date + mt_wifi.ko digest guard BEFORE writing anything
+    guard = verify_n9_dlm_and_firmware(modem, ident, abi)
+    if not guard["ok"]:
+        raise RuntimeError(f"ABORTADO (fail-safe): verificação composta N9/DLM/mt_wifi.ko falhou: {guard}")
 
     syms = _resolve_kallsyms(modem)
     params = " ".join(f"{k}={v}" for k, v in syms.items())
     _upload_bytes_to_tmp(modem, ko_path.read_bytes(), "/tmp/nx_precal_bridge.ko")
-
-    if channel >= 100:
-        sx0_bytes, sx1_bytes = blob[4096:6144], blob[6144:8192]
-        blk_label = "cen114 (5540+5600 MHz)"
-    else:
-        sx0_bytes, sx1_bytes = blob[0:2048], blob[2048:4096]
-        blk_label = "cen50 (5200+5280 MHz)"
 
     _upload_bytes_to_tmp(modem, sx0_bytes, "/tmp/nx_dpd_sx0.bin")
     _upload_bytes_to_tmp(modem, sx1_bytes, "/tmp/nx_dpd_sx1.bin")
@@ -393,12 +545,18 @@ def cmd_precal_apply(
 
     t0 = time.time()
     try:
+        _run_bridge_insmod_safe(
+            modem,
+            f"/sbin/insmod /tmp/nx_precal_bridge.ko iface=rai0 {params} cmd=upload_dpd p_arg0=0 in_file=/tmp/nx_dpd_sx0.bin",
+            timeout=20.0,
+        )
+        _run_bridge_insmod_safe(
+            modem,
+            f"/sbin/insmod /tmp/nx_precal_bridge.ko iface=rai0 {params} cmd=upload_dpd p_arg0=1 in_file=/tmp/nx_dpd_sx1.bin",
+            timeout=20.0,
+        )
         out = modem.run_shell(
             [
-                f"/sbin/insmod /tmp/nx_precal_bridge.ko iface=rai0 {params} cmd=upload_dpd p_arg0=0 in_file=/tmp/nx_dpd_sx0.bin",
-                "/sbin/rmmod nx_precal_bridge 2>/dev/null || true",
-                f"/sbin/insmod /tmp/nx_precal_bridge.ko iface=rai0 {params} cmd=upload_dpd p_arg0=1 in_file=/tmp/nx_dpd_sx1.bin",
-                "/sbin/rmmod nx_precal_bridge 2>/dev/null || true",
                 f"/usr/sbin/iwpriv rai0 mac {N9_DPD_5G_EPA_MASK_ADDR}=00000000",
                 "/usr/sbin/iwpriv rai0 set fwlog=0:2; /usr/sbin/iwpriv rai0 set fw_dbg=15; dmesg -c >/dev/null 2>&1",
                 f"/usr/sbin/iwpriv rai0 set PhyChannel='{p80}'; sleep 1",

@@ -4,6 +4,35 @@ Registro de todas as alterações relevantes do projeto **nx620v-suite**, organi
 
 ---
 
+## 2026-12-26 — Patch `E0` (boot frio 160 MHz em 1× CAC + CH 36 padrão), `nx_speedd` v3.2, Diagnóstico Wi-Fi v2 e endurecimento do toolkit Pre-Cal
+
+### Melhorado — Patch 160 MHz `E0` Integrado à Suíte (`web/backend/wifi_service.py`, `web/frontend/`, `cli/nx620v_suite.py`)
+- **Destravamento `E0` autônomo em RAM como modo padrão (sem primer `T4` nem captura `iPA` por unidade):**
+  - Envia `/tmp/nx_precal_bridge.ko` e a LUT sintética **Identidade + Flatness Unitária** (`2048 B`, `build_identity_dpd_blob()`) antes de reiniciar `rai0`, executando 1 único ciclo de CAC DFS legal (~65 s) seguido de ~6,7 s de injeção `EXT_CMD 0xac` (`Sx[0]=0xe0002c10`, `Sx[1]=0xe0002400`) + `0x002456ac=0` + pulso `PhyChannel 80M → 160M` pós-CAC (cortando o tempo total de boot frio de ~160 s para **~75 s** e mantendo 100% de compatibilidade via Wi-Fi).
+  - **Guarda composta obrigatória + fallback seguro:** valida as 6 palavras da tabela DLM N9 (`0x00245698..0x002456AC`), a data de build da N9 (`20231012183104`) e o SHA-256 do `mt_wifi.ko` no host (e revalida o prefixo de 5 palavras no roteador antes de escrever `0x002456ac`). Se a guarda falhar ou o ambiente não puder compilar `.ko`, faz fallback automático para o primer legal `T4`.
+  - Reversão (`build_revert_160_script` / `wifi-160 --revert`) limpa flags `E0` e restaura `0x002456ac=0x00000020` em RAM.
+- **Canal padrão `36` (`cen50`) ao selecionar 160 MHz:**
+  - Frontend (`WifiPage.tsx`), backend e CLI padronizam **CH 36 (`cen50`)** ao ativar 160 MHz — canal com melhores resultados comprovados em boot frio (`1.353–1.475 Mbps` em `AUTO`, `0,11–0,14% PER` em `2S-MCS10`, `0,38–0,57%` em `2S-MCS11`), evitando o bypass de calibração TX pós-CAC observado no CH 100 (`[DfsSwitchCheck]: DFS ByPass TX calibration`).
+  - Adicionado aviso explícito de **distância mínima (≥ 80 cm)** e **posicionamento físico do modem** na aba Wi-Fi 6 (`WifiPage.tsx`, `pt.ts`/`en.ts`, bundle recompilado em `web/static/`), no `README.md` (marcando a frente como em refinamento) e em `docs/how-to/wifi-160mhz-mt7915.md`.
+
+### Melhorado — Diagnóstico Wi-Fi v2 (`schema_version: 2`) e `nx_speedd` v3.2 (`web/backend/wifi_service.py`, `speedtest_service.py`, `tools/nx_speedd/`)
+- **Coletor `Diagnóstico Wi-Fi (.json)` ampliado para depuração completa:**
+  - Speedtest LAN integrado agora usa **8 fluxos TCP** (padrão **10 s** na UI) com amostragem periódica de `stainfo` a cada `1,5 s` gerando **`mcs_timeline`** e **`mcs_histogram`** (em vez de 1 única amostra).
+  - Inclui **CPU por núcleo (`cpu0..cpu3` busy/sys/sirq%)**, delta de `IRQ 10` (`0000:01:00.0`), `rai0 tx_dropped`, `qdisc`, registradores HW (`0x002456ac`, `TPC0 0x8308e7a0`, `ETBF 0x820ea0f0/f8`), flags `E0`/`T4` e **RSSI do cliente local** (`netsh wlan show interfaces` no Windows, respeitando redação de SSID/MAC).
+  - Novas pistas automáticas (`build_wifi_diag_hints`) para saturação por proximidade (`RSSI cliente > -25 dBm`), desbalanceamento MIMO de posicionamento (`>= 8 dB`), canal DFS `>= 100` com PER alto e saturação de `cpu3` (`sirq >= 85%`).
+- **`nx_speedd` v3.2 + `nx_speedc`** (`tools/nx_speedd/`, `web/backend/bin/nx_speedd`):
+  - Reescrito com `sendfile()` + `memfd` zero-copy (`13,43 Gbps` em loopback MT6890), `MSG_TRUNC` zero-copy em UL, `sendmmsg(64)` + `UDP_SEGMENT` (GSO) multi-worker e detecção dinâmica de IRQ Wi-Fi; corrigido `sleep` fracionário no BusyBox em `speedtest_service.py`.
+
+### Endurecido — Toolkit Pre-Cal, Snapshot RF Somente Leitura e Infraestrutura de Bancada (`tools/nx_precal_kmod/`, `tools/wifi_bench/`, `cli/modem_at.py`)
+- **`nx_precal_bridge.c` / `precal_manager.py` / `build_kmod.py`**: buffer de resposta MCU movido da pilha para `.bss` estático com dreno em timeout, contador atômico `g_cap_inflight` no hook de captura, guarda composta de 6 palavras DLM + build N9 + SHA-256 `mt_wifi.ko` e gerador `build_identity_dpd_blob()`.
+- **`nx_rf_snapshot.c` + `rf_snapshot.py`**: novo módulo kernel one-shot **estritamente somente leitura** para snapshot em lote de registradores MAC/PHY (`mac_io_read32`), RFIC MT7975 (`EXT_CMD 0x02`) e `EEPROMImage`, com bloqueio estrito contra endereços clear-on-read `WF_MIB` (`0x820EDxxx`/`0x820FDxxx`).
+- **`cli/modem_at.py` e `tools/wifi_bench/`**: suporte a `NX620V_SSH_BIND_ADDR` (`ssh -b`) para isolar o plano de controle SSH sobre Ethernet durante testes Wi-Fi, correção de liberação de taxa fixa para `iwpriv rai0 set AutoRate=1` (em vez de `FixedRate=0`) e suíte de testes unitários offline (`tools/wifi_bench/test_suite.py`).
+
+### Documentação Verificada (`README.md`, `docs/how-to/wifi-160mhz-mt7915.md`)
+- Documentação pública revisada para manter apenas achados comprovados em bancada (removendo afirmações retratadas como `TxPower=%` efetivo em `5GePA=1` ou ausência física das antenas 2/3) e incluindo aviso claro de posicionamento/distância em 160 MHz.
+
+---
+
 ## 2026-12-25 — Pesquisa & Protótipo CLI Nível 2: Módulo Kernel AArch64 Portátil em RAM (`tools/nx_precal_kmod/` + `wifi-precal`) para Pre-Cal DPD 5 GHz (MT7915E2)
 
 ### Adicionado — Construtor `.ko` Portátil Zero-SDK e Ponte MCU em RAM (`tools/nx_precal_kmod/`)
