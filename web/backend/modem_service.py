@@ -1019,7 +1019,7 @@ class ModemService:
 
             # Parse resumo Wi-Fi
             def _wquick(raw_w: str) -> Dict[str, Any]:
-                d: Dict[str, Any] = {"temp_c": None, "util_pct": None, "tx_per": None, "rx_per": None}
+                d: Dict[str, Any] = {"temp_c": None, "util_pct": None, "util_raw": None, "tx_per": None, "rx_per": None}
                 for ln in raw_w.splitlines():
                     if "CurrentTemperature" in ln:
                         m = re.search(r"=\s*(-?\d+)", ln)
@@ -1028,7 +1028,10 @@ class ModemService:
                     elif "Channel Utilization" in ln:
                         m = re.search(r"=\s*(\d+)", ln)
                         if m:
-                            d["util_pct"] = int(m.group(1))
+                            # mt_wifi get_channel_utilization() usa escala 0..255 (IEEE 802.11 BSS Load)
+                            raw_u = int(m.group(1))
+                            d["util_raw"] = raw_u
+                            d["util_pct"] = round(min(255, max(0, raw_u)) * 100.0 / 255.0)
                     elif "Tx fail" in ln:
                         m = re.search(r"PER=([0-9.]+)%", ln)
                         if m:

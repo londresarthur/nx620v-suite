@@ -503,6 +503,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                 }
                 label={wsLabel}
                 variant="outlined"
+                onClick={wsStatus !== 'live' ? () => void refreshNow() : undefined}
               />
 
               <Chip

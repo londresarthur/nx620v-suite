@@ -4,6 +4,17 @@ Registro de todas as alterações relevantes do projeto **nx620v-suite**, organi
 
 ---
 
+## 2026-12-26 — Correção de escala `Channel Utilization` (0–255 → 0–100%) e recuperação automática da UI sem F5
+
+### Corrigido (`web/backend/wifi_service.py`, `modem_service.py`, `ssh_session.py`, `web/frontend/`)
+- **Escala `Channel Utilization` (`iwpriv stat`):** corrigido o parser em `parse_iwpriv_stat` (`wifi_service.py`) e `_wquick` (`modem_service.py`). A função `get_channel_utilization` do `mt_wifi.ko` reporta ocupação na escala **0–255** do IEEE 802.11 BSS Load Element (`util = ((tx_pct + rx_pct) * 255) / 100`), o que fazia a UI exibir valores acima de 100% (ex.: `188%` em vez de `74%`). Agora `channel_util_pct` / `util_pct` são normalizados para `0–100%` (preservando `channel_util_raw` / `util_raw` no JSON) e o cabeçalho dos cards Wi-Fi (`WifiPage.tsx`) prioriza os valores ao vivo do WebSocket.
+- **Recuperação automática de status (`Erro router` → `Online` sem F5):**
+  - `AppContext.tsx` agora restaura `wsStatus` para `'live'` imediatamente ao receber `msg.type === 'telemetry'` (antes ficava travado em `'error'` indefinidamente após qualquer queda do roteador enquanto o WebSocket local permanecesse aberto), recarrega bootstrap pendente e escuta eventos `online` / `visibilitychange`.
+  - `WifiPage.tsx` recarrega automaticamente `/api/wifi/state` quando `wsStatus` transita de `'error'`/`'reconnecting'` para `'live'`, e o chip de status na barra superior (`AppShell.tsx`) agora permite clique para forçar reconexão/refresh.
+  - `ssh_session.py`: keepalive SSH reduzido de `15s × 3` (45 s) para `5s × 2` (~10 s, `ConnectTimeout=5`) para detectar quedas de enlace mais rápido.
+
+---
+
 ## 2026-12-26 — Patch `E0` (boot frio 160 MHz em 1× CAC + CH 36 padrão), `nx_speedd` v3.2, Diagnóstico Wi-Fi v2 e endurecimento do toolkit Pre-Cal
 
 ### Melhorado — Patch 160 MHz `E0` Integrado à Suíte (`web/backend/wifi_service.py`, `web/frontend/`, `cli/nx620v_suite.py`)

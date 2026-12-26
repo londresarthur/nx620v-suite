@@ -147,6 +147,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const mountedRef = useRef(true);
   const intentionalCloseRef = useRef(false);
   const backoffMsRef = useRef(1500);
+  const wsStatusRef = useRef<WsStatus>('connecting');
+  const bootstrapRef = useRef<BootstrapData | null>(null);
   const wasSatRef = useRef(false);
   const satAudioRef = useRef(satAudio);
   satAudioRef.current = satAudio;
@@ -154,6 +156,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   engModeRef.current = engMode;
   const tRef = useRef(t);
   tRef.current = t;
+
+  const updateWsStatus = useCallback((next: WsStatus) => {
+    wsStatusRef.current = next;
+    setWsStatus(next);
+  }, []);
 
   const notify = useCallback((message: string, severity: AlertColor = 'info') => {
     setSnackbar({ open: true, message, severity });
@@ -257,24 +264,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const pin = getUiPin();
     const url = `${proto}//${window.location.host}/ws/telemetry${pin ? `?pin=${encodeURIComponent(pin)}` : ''}`;
-    setWsStatus('connecting');
+    updateWsStatus('connecting');
     const ws = new WebSocket(url);
     wsRef.current = ws;
     intentionalCloseRef.current = false;
 
     ws.onopen = () => {
       backoffMsRef.current = 1500;
-      setWsStatus('live');
+      updateWsStatus('live');
     };
     ws.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === 'telemetry' && msg.data) {
+          const wasDown = wsStatusRef.current !== 'live';
+          updateWsStatus('live');
           ingestTelemetry(msg.data);
+          if (wasDown && !bootstrapRef.current) {
+            void reloadBootstrapRef.current(false);
+          }
         } else if (msg.type === 'ubus' && msg.event) {
           setUbusEvents((prev) => [...prev.slice(-149), msg.event]);
         } else if (msg.type === 'error') {
-          setWsStatus('error');
+          updateWsStatus('error');
         }
       } catch {
         // ignore malformed packet
@@ -285,61 +297,99 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return;
       }
       if (ev.code === 4401) {
-        setWsStatus('error');
+        updateWsStatus('error');
         setPinOpen(true);
         notify(tRef.current('toast.pinRequired'), 'warning');
         return;
       }
-      setWsStatus('reconnecting');
+      updateWsStatus('reconnecting');
       const delay = backoffMsRef.current;
       backoffMsRef.current = Math.min(15000, Math.round(delay * 1.8));
       reconnectTimerRef.current = window.setTimeout(connectWs, delay);
     };
-  }, [ingestTelemetry, notify]);
+  }, [ingestTelemetry, notify, updateWsStatus]);
 
-  const reloadBootstrap = useCallback(async () => {
-    try {
-      const data = await apiFetch<BootstrapData>('/api/bootstrap');
-      if (!mountedRef.current) return;
-      setBootstrap(data);
-      setPresets(data.presets || []);
-      setSessions(data.sessions || []);
-      setRecordingId(data.recording_session_id ?? null);
-      if (data.boot_all) setBootAll(data.boot_all);
-      if (data.boot_reapply) setBootReapply(data.boot_reapply);
-      if (data.wifi_160_guard) setWifi160Guard(data.wifi_160_guard);
-      const lat = data.settings?.antenna_lat;
-      const lon = data.settings?.antenna_lon;
-      if (lat && lon && !Number.isNaN(Number(lat)) && !Number.isNaN(Number(lon))) {
-        setAntennaCoords([parseFloat(lat), parseFloat(lon)]);
-      } else {
-        setAntennaCoords(null);
+  const reloadBootstrapRef = useRef<(reconnectSocket?: boolean) => Promise<void>>(async () => {});
+
+  const reloadBootstrap = useCallback(
+    async (reconnectSocket = true) => {
+      try {
+        const data = await apiFetch<BootstrapData>('/api/bootstrap');
+        if (!mountedRef.current) return;
+        bootstrapRef.current = data;
+        setBootstrap(data);
+        setPresets(data.presets || []);
+        setSessions(data.sessions || []);
+        setRecordingId(data.recording_session_id ?? null);
+        if (data.boot_all) setBootAll(data.boot_all);
+        if (data.boot_reapply) setBootReapply(data.boot_reapply);
+        if (data.wifi_160_guard) setWifi160Guard(data.wifi_160_guard);
+        const lat = data.settings?.antenna_lat;
+        const lon = data.settings?.antenna_lon;
+        if (lat && lon && !Number.isNaN(Number(lat)) && !Number.isNaN(Number(lon))) {
+          setAntennaCoords([parseFloat(lat), parseFloat(lon)]);
+        } else {
+          setAntennaCoords(null);
+        }
+        if (data.telemetry?.ts) {
+          ingestTelemetry(data.telemetry);
+        }
+        if (reconnectSocket) {
+          connectWs();
+        }
+      } catch (e) {
+        if (!(e instanceof PinRequiredError)) {
+          notify(`Bootstrap: ${(e as Error).message}`, 'error');
+        }
       }
-      if (data.telemetry?.ts) {
-        ingestTelemetry(data.telemetry);
-      }
-      connectWs();
-    } catch (e) {
-      if (!(e instanceof PinRequiredError)) {
-        notify(`Bootstrap: ${(e as Error).message}`, 'error');
-      }
-    }
-  }, [connectWs, ingestTelemetry, notify]);
+    },
+    [connectWs, ingestTelemetry, notify]
+  );
+  reloadBootstrapRef.current = reloadBootstrap;
 
   useEffect(() => {
     mountedRef.current = true;
     registerPinRequiredHandler(() => setPinOpen(true));
-    reloadBootstrap();
+    reloadBootstrap(true);
+
+    const handleNetworkRecover = () => {
+      if (!mountedRef.current) return;
+      const ws = wsRef.current;
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        backoffMsRef.current = 1500;
+        connectWs();
+      } else if (wsStatusRef.current !== 'live') {
+        void apiFetch<TelemetryData>('/api/telemetry?fresh=true')
+          .then((tel) => {
+            if (!mountedRef.current) return;
+            updateWsStatus('live');
+            ingestTelemetry(tel);
+          })
+          .catch(() => {
+            // mantém ciclo normal do backend até o roteador responder
+          });
+      }
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        handleNetworkRecover();
+      }
+    };
+    window.addEventListener('online', handleNetworkRecover);
+    document.addEventListener('visibilitychange', handleVisibility);
+
     return () => {
       mountedRef.current = false;
       intentionalCloseRef.current = true;
+      window.removeEventListener('online', handleNetworkRecover);
+      document.removeEventListener('visibilitychange', handleVisibility);
       if (reconnectTimerRef.current) {
         window.clearTimeout(reconnectTimerRef.current);
         reconnectTimerRef.current = null;
       }
       wsRef.current?.close();
     };
-  }, [reloadBootstrap]);
+  }, [connectWs, ingestTelemetry, reloadBootstrap, updateWsStatus]);
 
   const submitPin = useCallback(
     (pin: string) => {
@@ -351,13 +401,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const refreshNow = useCallback(async () => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+      backoffMsRef.current = 1500;
+      connectWs();
+    }
     try {
       const tel = await apiFetch<TelemetryData>('/api/telemetry?fresh=true');
+      updateWsStatus('live');
       ingestTelemetry(tel);
     } catch (e) {
+      updateWsStatus('error');
       notify((e as Error).message, 'error');
     }
-  }, [ingestTelemetry, notify]);
+  }, [connectWs, ingestTelemetry, notify, updateWsStatus]);
 
   const toggleAllBootReapply = useCallback(async () => {
     try {

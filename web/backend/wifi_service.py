@@ -503,6 +503,7 @@ def parse_iwpriv_stat(raw: str) -> Dict[str, Any]:
         "rx_crc": None,
         "rx_per_pct": None,
         "channel_util_pct": None,
+        "channel_util_raw": None,
         "phy_resets": None,
         "raw": raw.strip(),
     }
@@ -532,7 +533,10 @@ def parse_iwpriv_stat(raw: str) -> Dict[str, Any]:
         elif "Channel Utilization" in ln:
             m = re.search(r"=\s*(\d+)", ln)
             if m:
-                out["channel_util_pct"] = int(m.group(1))
+                # mt_wifi get_channel_utilization() retorna escala IEEE 802.11 QBSS Load (0..255 = 0..100%)
+                raw_u = int(m.group(1))
+                out["channel_util_raw"] = raw_u
+                out["channel_util_pct"] = round(min(255, max(0, raw_u)) * 100.0 / 255.0)
         elif "Phy_Reset_Cnt" in ln:
             m = re.search(r"=\s*(\d+)", ln)
             if m:

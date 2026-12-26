@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Box,
@@ -102,7 +102,8 @@ interface Radio5Form {
 export const WifiPage: React.FC = () => {
   const { t } = useTranslation();
   const theme = useTheme();
-  const { telemetry, wifi160Guard, setWifi160Guard, setBootAll, notify } = useApp();
+  const { telemetry, wsStatus, wifi160Guard, setWifi160Guard, setBootAll, notify } = useApp();
+  const prevWsStatusRef = useRef(wsStatus);
 
   const [stacks, setStacks] = useState({ ra0: '1,0,0,0,0,0', rai0: '2,0,0,0,0,0' });
   const [showPass2, setShowPass2] = useState(false);
@@ -338,10 +339,25 @@ export const WifiPage: React.FC = () => {
     loadWifiFull();
   }, [loadWifiFull]);
 
+  // Ao recuperar conexão com o roteador (error/reconnecting -> live), recarrega estado Wi-Fi sem precisar de F5
+  useEffect(() => {
+    const prev = prevWsStatusRef.current;
+    prevWsStatusRef.current = wsStatus;
+    if (wsStatus === 'live' && (prev === 'error' || prev === 'reconnecting')) {
+      void loadWifiFull();
+    }
+  }, [wsStatus, loadWifiFull]);
+
   const wl2 = telemetry?.wifi_live?.ra0;
   const wl5 = telemetry?.wifi_live?.rai0;
-  const liveHdr2 = statHdr2 || (wl2?.temp_c != null ? `${wl2.temp_c}°C · Util ${wl2.util_pct ?? '--'}% · TX PER ${wl2.tx_per ?? '--'}%` : '');
-  const liveHdr5 = statHdr5 || (wl5?.temp_c != null ? `${wl5.temp_c}°C · Util ${wl5.util_pct ?? '--'}% · TX PER ${wl5.tx_per ?? '--'}%` : '');
+  const liveHdr2 =
+    wl2?.temp_c != null
+      ? `${wl2.temp_c}°C · Util ${wl2.util_pct ?? '--'}% · TX PER ${wl2.tx_per ?? '--'}% · RX ${wl2.rx_per ?? '--'}%`
+      : statHdr2;
+  const liveHdr5 =
+    wl5?.temp_c != null
+      ? `${wl5.temp_c}°C · Util ${wl5.util_pct ?? '--'}% · TX PER ${wl5.tx_per ?? '--'}% · RX ${wl5.rx_per ?? '--'}%`
+      : statHdr5;
 
   const saveSsid = async (iface: 'ra0' | 'rai0') => {
     const f = iface === 'ra0' ? ssid2 : ssid5;
