@@ -155,6 +155,7 @@ var commands = []command{
 	{"sinal", "Sinal e antena", "signal", "Signal and cell"},
 	{"temp", "Temperaturas e ventoinha", "temp", "Temperatures and fan"},
 	{"ip", "IPs atuais da conexão", "ip", "Current connection IPs"},
+	{"testar", "Diagnóstico rápido de conectividade", "diag", "Quick connectivity diagnostics"},
 	{"consumo", "Dados usados desde que ligou", "usage", "Data used since startup"},
 	{"esim", "Ver e trocar o perfil", "esim", "See and switch the profile"},
 	{"modo", "4G, 5G ou automático", "mode", "4G, 5G or automatic"},
@@ -163,6 +164,8 @@ var commands = []command{
 	{"desfazer", "Voltar a última mudança de rede", "undo", "Undo the last network change"},
 	{"ventoinha", "Controlar a ventoinha", "fan", "Control the fan"},
 	{"led", "Apagar ou acender o LED do painel", "led", "Turn the panel LED on or off"},
+	{"dormir", "Colocar o roteador em suspensão", "sleep", "Put the router to sleep"},
+	{"acordar", "Acordar do modo Eco Conectado", "wake", "Wake from Eco Connected mode"},
 	{"sms", "Ler os SMS", "sms", "Read SMS"},
 	{"reiniciar", "Reiniciar rede ou roteador", "reboot", "Restart the network or the router"},
 	{"avisos", "Escolher os avisos", "alerts", "Choose the alerts"},
@@ -174,6 +177,8 @@ func canonical(s string) string {
 	switch s {
 	case "start", "menu":
 		return "ajuda"
+	case "diagnostico", "ping":
+		return "testar"
 	}
 	for _, c := range commands {
 		if s == c.pt || s == c.en {
@@ -384,8 +389,10 @@ func (b *Bot) command(ctx context.Context, cmd, arg string) {
 			s += "\n/" + l.T(c.pt+": "+c.ptHelp, c.en+": "+c.enHelp)
 		}
 		b.send(ctx, s, []Button{{"Status", "v:status"}, {l.T("Sinal", "Signal"), "v:sinal"}, {"eSIM", "v:esim"}},
-			[]Button{{"IPs", "v:ip"}, {l.T("Modo de rede", "Network mode"), "v:modo"}},
+			[]Button{{"IPs", "v:ip"}, {l.T("Diagnóstico", "Diagnostics"), "v:testar"}, {l.T("Modo de rede", "Network mode"), "v:modo"}},
 			[]Button{{l.T("Ventoinha", "Fan"), "v:ventoinha"}, {l.T("Reiniciar", "Restart"), "v:reiniciar"}})
+	case "testar":
+		b.quickDiag(ctx)
 	case "status", "sinal", "ip", "temp", "consumo":
 		t, err := b.panel.Telemetry()
 		if err != nil {
@@ -414,6 +421,10 @@ func (b *Bot) command(ctx context.Context, cmd, arg string) {
 		b.fan(ctx)
 	case "led":
 		b.led(ctx)
+	case "dormir":
+		b.sleepMenu(ctx, arg)
+	case "acordar":
+		b.wakeNow(ctx)
 	case "sms":
 		b.sms(ctx)
 	case "reiniciar":
@@ -725,4 +736,189 @@ func (b *Bot) alerts(ctx context.Context) {
 		"Alerts:\n\nInternet, restart and temperature above %.0f °C: %s\nNew SMS: %s"), c.TempMax, yes[c.Alerts], now),
 		[]Button{flip(c.Alerts, l.T("avisos gerais", "general alerts"), func(c *Config, v bool) { c.Alerts = v })},
 		modes)
+}
+
+func parseSleepDuration(arg string) int {
+	s := strings.ToLower(strings.TrimSpace(arg))
+	if s == "" {
+		return 0
+	}
+	total, cur := 0, 0
+	hasDigit := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if ch >= '0' && ch <= '9' {
+			cur = cur*10 + int(ch-'0')
+			hasDigit = true
+			continue
+		}
+		if !hasDigit {
+			continue
+		}
+		switch ch {
+		case 'd':
+			total += cur * 86400
+		case 'h':
+			total += cur * 3600
+		case 'm':
+			total += cur * 60
+		case 's':
+			total += cur
+		}
+		cur, hasDigit = 0, false
+	}
+	if hasDigit && total == 0 {
+		total = cur * 60 // numero puro = minutos
+	}
+	if total > 90*86400 {
+		total = 90 * 86400
+	}
+	return total
+}
+
+func (b *Bot) sleepMenu(ctx context.Context, arg string) {
+	l := b.lang()
+	st, err := b.panel.call("GET", "/api/power/sleep", nil)
+	if err != nil {
+		b.fail(ctx, err)
+		return
+	}
+	if sleeping, _ := st["sleeping"].(bool); sleeping {
+		b.send(ctx, l.T("O roteador está em Eco Conectado (Wi-Fi e LEDs desligados).", "The router is in Eco Connected mode (Wi-Fi and LEDs off)."),
+			[]Button{b.button(l.T("Acordar agora", "Wake up now"), func(ctx context.Context) { b.wakeNow(ctx) })})
+		return
+	}
+	timerSec := parseSleepDuration(arg)
+	wpsReady, _ := st["wps_wake_ready"].(bool)
+	s3OK, _ := st["s3_supported"].(bool)
+
+	timerTxt := l.T("sem timer (despertar manual)", "no timer (manual wake)")
+	if timerSec > 0 {
+		timerTxt = l.T("timer de ", "timer: ") + l.human(time.Duration(timerSec)*time.Second)
+	}
+	wpsTxt := l.T("Indisponível", "Unavailable")
+	if wpsReady {
+		wpsTxt = l.T("Pronto", "Ready")
+	}
+
+	ask := func(level, titlePT, titleEN, warnPT, warnEN string) Button {
+		return b.button(l.T(titlePT, titleEN), func(ctx context.Context) {
+			q := fmt.Sprintf(l.T("Confirmar %s (%s)?\n\n%s", "Confirm %s (%s)?\n\n%s"),
+				l.T(titlePT, titleEN), timerTxt, l.T(warnPT, warnEN))
+			b.confirm(ctx, q, func(ctx context.Context) {
+				if _, err := b.panel.call("POST", "/api/power/sleep", M{
+					"level":     level,
+					"timer_sec": timerSec,
+					"source":    "telegram",
+				}); err != nil {
+					b.fail(ctx, err)
+					return
+				}
+				if level == "eco" {
+					b.send(ctx, l.T("Entrando em Eco Conectado. Envie /acordar ou pressione WPS quando quiser religar o Wi-Fi.",
+						"Entering Eco Connected mode. Send /wake or press WPS whenever you want Wi-Fi back."))
+				} else {
+					b.send(ctx, l.T("Entrando em suspensão S3. Aviso aqui assim que o roteador acordar e o 4G/5G voltar.",
+						"Entering S3 deep sleep. I will message here as soon as the router wakes and cellular returns."))
+				}
+			})
+		})
+	}
+
+	rows := [][]Button{
+		{ask("eco",
+			"1 · Eco Conectado (PDN 0 s)", "1 · Eco Connected (PDN 0 s)",
+			"Desliga Wi-Fi, LEDs e reduz CPU. 4G/5G, Telegram (/acordar) e SMS (ACORDAR/WAKE) continuam ativos.",
+			"Turns off Wi-Fi, LEDs and lowers CPU. Cellular, Telegram (/wake) and SMS (WAKE) stay active.")},
+	}
+	if s3OK && (wpsReady || timerSec > 0) {
+		rows = append(rows,
+			[]Button{ask("s3_fast",
+				"2 · S3 Rápido CFUN=4 (PDN ~16 s)", "2 · S3 Fast CFUN=4 (PDN ~16 s)",
+				"ATENÇÃO: desliga Wi-Fi, Ethernet e rádio 4G/5G (SIM mantido). Este bot perde contato até acordar pelo botão físico WPS ou Timer RTC.",
+				"WARNING: turns off Wi-Fi, Ethernet and cellular radio (SIM kept). This bot loses contact until woken by the physical WPS button or RTC Timer.")},
+			[]Button{ask("s3_max",
+				"3 · S3 Máximo CFUN=0 (PDN ~19 s)", "3 · S3 Max CFUN=0 (PDN ~19 s)",
+				"ATENÇÃO: desliga Wi-Fi, Ethernet, rádio 4G/5G e chip SIM (atenção se usar PIN). Este bot perde contato até acordar via WPS ou Timer RTC.",
+				"WARNING: turns off Wi-Fi, Ethernet, cellular radio and SIM power (watch out if SIM PIN is set). This bot loses contact until woken via WPS or RTC Timer.")},
+		)
+	}
+
+	header := fmt.Sprintf(l.T(
+		"Suspensão & Economia\nWPS Wake: %s · %s\n\nDica: use /dormir 2h ou /dormir 1d para incluir um timer.",
+		"Sleep & Power Saving\nWPS Wake: %s · %s\n\nTip: use /sleep 2h or /sleep 1d to set a timer."),
+		wpsTxt, timerTxt)
+	b.send(ctx, header, rows...)
+}
+
+func (b *Bot) wakeNow(ctx context.Context) {
+	l := b.lang()
+	res, err := b.panel.call("POST", "/api/power/wake", M{"reason": "telegram"})
+	if err != nil {
+		b.fail(ctx, err)
+		return
+	}
+	if already, _ := res["already_awake"].(bool); already {
+		b.send(ctx, l.T("O roteador já está acordado.", "The router is already awake."))
+		return
+	}
+	b.send(ctx, l.T("Roteador acordado! Wi-Fi e LEDs restaurados.", "Router awake! Wi-Fi and LEDs restored."))
+}
+
+func formatQuickDiagMessage(l Lang, res M) string {
+	var sb strings.Builder
+	sb.WriteString(l.T("Diagnóstico rápido", "Quick diagnostics"))
+	if ms, ok := num(res["total_ms"]); ok && ms > 0 {
+		sb.WriteString(fmt.Sprintf(" (%.1f s)", ms/1000.0))
+	}
+	sb.WriteString("\n")
+	for _, raw := range list(res["checks"]) {
+		c, ok := raw.(M)
+		if !ok {
+			continue
+		}
+		st := str(c["status"])
+		ico := "❌"
+		if st == "ok" {
+			ico = "✅"
+		} else if st == "warn" {
+			ico = "⚠️"
+		}
+		name := str(c["name"])
+		detailPT := str(c["detail"])
+		detail := l.T(detailPT, or(str(c["detail_en"]), detailPT))
+		msTxt := ""
+		if ms, ok := num(c["ms"]); ok {
+			msTxt = fmt.Sprintf("%.0f ms", ms)
+		}
+		sb.WriteString("\n")
+		sb.WriteString(ico + " " + name + ": ")
+		switch {
+		case msTxt != "" && detail != "":
+			sb.WriteString(msTxt + " · " + detail)
+		case msTxt != "":
+			sb.WriteString(msTxt)
+		default:
+			sb.WriteString(detail)
+		}
+	}
+	verdictPT := str(res["verdict"])
+	verdict := l.T(verdictPT, or(str(res["verdict_en"]), verdictPT))
+	if verdict != "" {
+		sb.WriteString("\n\n")
+		sb.WriteString(l.T("Resumo: ", "Summary: "))
+		sb.WriteString(verdict)
+	}
+	return sb.String()
+}
+
+func (b *Bot) quickDiag(ctx context.Context) {
+	l := b.lang()
+	res, err := b.panel.call("GET", "/api/net/quick-check", nil)
+	if err != nil {
+		b.fail(ctx, err)
+		return
+	}
+	b.send(ctx, formatQuickDiagMessage(l, res),
+		[]Button{{l.T("Testar novamente", "Run again"), "v:testar"}})
 }

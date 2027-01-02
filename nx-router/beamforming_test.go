@@ -339,6 +339,9 @@ func TestBeamformingLteAndWcdmaTxPower(t *testing.T) {
 	if lteP == nil || *lteP != 19 || lteC == nil || *lteC != -12 || ltePl == nil || *ltePl != 112 {
 		t.Fatalf("LTE TxPowers inesperado: pusch=%v pucch=%v pl=%v", lteP, lteC, ltePl)
 	}
+	if pl := svc.PathLossByTech("LTE"); pl == nil || *pl != 112 {
+		t.Fatalf("PathLossByTech(LTE) inesperado: %v", pl)
+	}
 	uTx, uCtrl, _ := svc.TxPowers() // Mode == "3g"
 	if uTx == nil || *uTx != 15 || uCtrl == nil || *uCtrl != -8 {
 		t.Fatalf("3G WCDMA TxPowers inesperado: ueTx=%v dpcch=%v", uTx, uCtrl)

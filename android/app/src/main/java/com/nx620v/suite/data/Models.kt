@@ -35,6 +35,7 @@ data class CellInfo(
     val taTech: String? = null,
     val taScsKhz: Int? = null,
     val taUpdatedAt: Long? = null,
+    val pathLossDb: Int? = null,
 )
 
 data class CaCarrierInfo(
@@ -285,10 +286,15 @@ data class EstimatedTower(
     val distanceKm: Double = 0.0,
     val bearingFromUser: Double = 0.0,
     val bestSectorAz: Double? = null,
+    val azDiffDeg: Double? = null,
+    val taErrM: Int? = null,
     val bandsText: String = "",
     val hasMassiveMimo: Boolean = false,
     val matchedBand: Boolean = false,
     val score: Double = 0.0,
+    val probabilityPct: Int = 0,
+    val confidence: String = "",
+    val reasons: List<String> = emptyList(),
     val isSei: Boolean = false,
     val seiUpgrade: Boolean = false,
     val seiProtocol: String = "",
@@ -686,6 +692,49 @@ data class DiagStreamStatus(
     val endpoint: String get() = if (ip.isNotEmpty()) "$ip:$port" else ""
 }
 
+data class SleepRecordInfo(
+    val level: String = "",
+    val levelLabel: String = "",
+    val durationSec: Double = 0.0,
+    val wakeReason: String = "",
+    val wifiSec: Double = 0.0,
+    val pdnSec: Double = 0.0,
+    val pdnOk: Boolean = true,
+    val error: String = "",
+)
+
+data class SleepStatusInfo(
+    val s3Supported: Boolean = false,
+    val rtcSupported: Boolean = false,
+    val wpsWakeReady: Boolean = false,
+    val wpsError: String = "",
+    val sleeping: Boolean = false,
+    val transitioning: Boolean = false,
+    val level: String = "",
+    val levelLabel: String = "",
+    val timerSec: Int = 0,
+    val remainingSec: Int = 0,
+    val maxTimerDays: Int = 90,
+    val lastSleep: SleepRecordInfo? = null,
+)
+
+data class QuickDiagCheckInfo(
+    val id: String = "",
+    val name: String = "",
+    val status: String = "", // ok, warn, fail
+    val ms: Double? = null,
+    val detail: String = "",
+)
+
+data class QuickDiagResultInfo(
+    val ok: Boolean = false,
+    val tone: String = "error", // success, warning, error
+    val verdict: String = "",
+    val totalMs: Long = 0L,
+    val checkedAt: Long = 0L,
+    val checks: List<QuickDiagCheckInfo> = emptyList(),
+)
+
 data class HardwareOverview(
     val cpuFreq: CpuFreqInfo = CpuFreqInfo(),
     val hwnatEnabled: Boolean? = null,
@@ -709,6 +758,7 @@ data class HardwareOverview(
     val raLifetimeSec: Int? = null,
     val lanWiredCount: Int = 0,
     val lanWifiCount: Int = 0,
+    val sleep: SleepStatusInfo = SleepStatusInfo(),
 )
 
 data class WifiRadioInfo(

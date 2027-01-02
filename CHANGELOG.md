@@ -4,6 +4,26 @@ Registro de todas as alterações relevantes do projeto **nx620v-suite**, organi
 
 ---
 
+## v2.3.0 (2027-01-02) — Suspensão Profunda S3 & Eco Conectado (WPS/Timer/Telegram/SMS), Estimador Bayesiano de ERBs (Fase 1) e Diagnóstico Rápido de Conectividade
+
+### Suspensão & Economia de Energia (`nx-router/`, `tools/nx_wps_wake/`, `web/`, `android/`, `telegram/`)
+- **Três níveis configuráveis em menu dropdown** com ícone de ajuda explicando o que desliga, como acordar e o tempo esperado até o PDN ficar operacional (100% em RAM `/tmp`, zero alteração em partições de sistema):
+  - **Nível 1 · Eco Conectado (PDN: 0 s · Wi-Fi: ~9 s):** desliga Wi-Fi 2.4/5 GHz e LEDs frontais e reduz CPU para `powersave`, mantendo 4G/5G/PDN e Ethernet vivos; acorda via botão físico **WPS**, **Telegram (`/acordar`)**, **SMS novo** (`ACORDAR`/`WAKE`/`DESPERTAR`), painel Web/App ou timer.
+  - **Nível 2 · S3 Rápido (`AT+CFUN=4`, PDN: ~16 s · Wi-Fi: ~9 s — recomendado):** suspensão real em RAM (`mem`/`deep`), desligando CPUs, Wi-Fi (PCIe PHY off), Ethernet 2.5G, LEDs e rádio 4G/5G mantendo o SIM pronto; acorda instantaneamente pelo **botão físico WPS** ou **Timer RTC**.
+  - **Nível 3 · S3 Máximo (`AT+CFUN=0`, PDN: ~19 s · Wi-Fi: ~9 s):** igual ao S3 Rápido e também corta a alimentação do chip SIM.
+- **Módulo kernel `wps_wake.ko` (4 KB, RAM-only):** habilita `IRQ 134` (`WPS_KEY`) como fonte de despertar S3 com checagem de `vermagic` (`4.19.205`); bloqueia S3 sem timer caso outro firmware não suporte o módulo, liberando S3 com Timer RTC mediante aviso explícito.
+- **Timer de despertar estilo contagem regressiva (`DD : HH : MM`, até 90 dias)** usando o RTC de hardware (`mt6330-rtc`), além de auto-recuperação pós-reboot/crash via `/tmp/nx_sleep_state.json`, confirmação antes de suspender, resumo do último sono e comandos `/dormir` e `/acordar` no bot do Telegram.
+
+### Estimador Bayesiano de ERB Servidora — Fase 1 (`nx-router/`, `web/`, `android/`)
+- **Motor bayesiano com paridade 1:1 Web & Android (`anatelClientStore.ts`, `LocalAnatelStore.kt`):** substitui a pontuação linear anterior por log-verossimilhança contínua (TA assimétrico com perda Huber, atenuação horizontal direcional 3GPP TR 38.901 filtrada pela banda ativa, limites físicos de path loss L1 `path_loss_db` extraído do `diag-stream`, assinatura defensiva multi-portadora CA/EN-DC, suporte a upgrades SEI e portas Massive MIMO) convertida em **probabilidades posteriores (%)** e nível de confiança (`Alta`, `Média`, `Empate`).
+- **Proteção contra cadastro 4G defasado:** nenhuma penalidade por divergência de largura de banda 4G LTE (ex.: 10 MHz licenciados na Anatel vs 20 MHz reais no ar).
+- **Mapa multi-candidato (`AnatelPage.tsx`, `AnatelMapLayer.kt`, `AnatelScreen.kt`):** quando há empate ou confiança média, exibe links secundários para as candidatas `#2`/`#3` (com `≥ 15%`), badges de confiança/probabilidade e chips explicativos dos critérios determinantes.
+
+### Diagnóstico Rápido de Conectividade (`nx-router/`, `web/`, `android/`, `telegram/`)
+- **Botão de Diagnóstico Rápido (`quick_diag.go`, `QuickDiagDialog.tsx`, `AppShell.tsx`, `MainActivity.kt`):** executa bateria paralela de verificações de conectividade (WAN/PDN, IPv4/IPv6, DNS, HTTP, WireGuard/Kill-Switch e 464XLAT/CLAT) em 1 clique no topo da interface Web, no app Android e no bot do Telegram, retornando veredito claro e latência de cada etapa.
+
+---
+
 ## v2.2.3 (2027-01-01) — Paridade 1:1 Anatel TA/Torres no Android, Bônus Massive MIMO via Beamforming, Telefone 0.3.4 Unificado e Refinamento 4G UL CA
 
 ### Telefone — VoLTE e VoWiFi em um programa só (PR #11, componente 0.3.4)

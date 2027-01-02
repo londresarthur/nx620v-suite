@@ -32,14 +32,14 @@ val hasReleaseSigning = resolvedStoreFile != null &&
 
 val resolvedVersionName = (project.findProperty("versionName") as? String)?.trim()?.takeIf { it.isNotEmpty() }
     ?: System.getenv("ANDROID_VERSION_NAME")?.trim()?.takeIf { it.isNotEmpty() }
-    ?: "2.2.3"
+    ?: "2.3.0"
 val rawVersionCode = (project.findProperty("versionCode") as? String)?.trim()?.takeIf { it.isNotEmpty() }
     ?: System.getenv("ANDROID_VERSION_CODE")?.trim()?.takeIf { it.isNotEmpty() }
 val resolvedVersionCode = if (rawVersionCode != null) {
     rawVersionCode.toIntOrNull()?.takeIf { it >= 1 }
         ?: throw GradleException("Invalid versionCode '$rawVersionCode' (expected positive integer)")
 } else {
-    20203
+    20300
 }
 val resolvedGitCommit = providers.exec {
     commandLine("git", "rev-parse", "--short=7", "HEAD")

@@ -7,6 +7,7 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"math"
@@ -32,7 +33,7 @@ import (
 //go:embed all:web
 var webFS embed.FS
 
-const version = "2.2.3"
+const version = "2.3.0"
 
 const masked = "••••"
 
@@ -69,6 +70,7 @@ type Server struct {
 	rec     *Sessions
 	ubus    *Ubus
 	hwHist  *HwHistory
+	sleep   *SleepService
 
 	bootID           func() string
 	bootEp           any
@@ -130,6 +132,30 @@ func NewServer(st *Store, m *Modem, api DataModel) (*Server, error) {
 	s.updater = NewUpdater(st, baseDir, m.sh, s.updateBusyReason, s.broadcastState)
 	s.ubus = &Ubus{on: s.onUbus}
 	s.hwHist = NewHwHistory("/sys", 360)
+	s.sleep = NewSleepService(m, s.vw, func() ([]smsItem, error) {
+		raw, err := m.smsList(0)
+		if err != nil {
+			return nil, err
+		}
+		return parseModemSMS(raw)
+	}, func() {
+		s.modem.refresh(false, false, true)
+		s.poke()
+		s.broadcastState("/api/power/sleep")
+	})
+	s.sleep.onWake = func(rec SleepRecord) {
+		if s.tg == nil || rec.WakeReason == "telegram" {
+			return
+		}
+		dur := fmt.Sprintf("%.0f s", rec.DurationSec)
+		if rec.DurationSec >= 60 {
+			dur = fmt.Sprintf("%dm %02ds", int(rec.DurationSec)/60, int(rec.DurationSec)%60)
+		}
+		reason := WakeReasonLabel(rec.WakeReason)
+		pt := fmt.Sprintf("NX620v acordou (%s · %s · motivo: %s · PDN em %.1f s).", rec.LevelLabel, dur, reason, rec.PdnSec)
+		en := fmt.Sprintf("NX620v woke up (%s · %s · trigger: %s · PDN in %.1f s).", rec.LevelLabel, dur, reason, rec.PdnSec)
+		s.tg.Notify(pt, en)
+	}
 	s.sys.restartUbus = s.ubus.Restart
 	s.wifi.pending = func() bool {
 		return boolean(s.rebootPrompt()["pending"]) || s.bootAutoApplying.Load() || s.bootWifi160Skipped()
@@ -146,6 +172,9 @@ func (s *Server) Close() {
 	s.rec.Stop()
 	if s.clat != nil {
 		s.clat.Stop()
+	}
+	if s.sleep != nil {
+		s.sleep.Close()
 	}
 	if s.beam != nil {
 		s.beam.Close()
@@ -884,6 +913,12 @@ func (s *Server) collectWithOpts(sc Scope, needPayload bool) (json.RawMessage, e
 		nrPusch, nrPucch, nrPl := s.beam.TxPowersByTech("NR")
 		ltePusch, ltePucch, ltePl := s.beam.TxPowersByTech("LTE")
 		umtsTx, umtsDpcch, _ := s.beam.TxPowersByTech("UMTS")
+		if nrPl == nil {
+			nrPl = s.beam.PathLossByTech("NR")
+		}
+		if ltePl == nil {
+			ltePl = s.beam.PathLossByTech("LTE")
+		}
 
 		if ca, ok := tel["ca"].(M); ok {
 			refTech := str(ca["rf_tech"])
@@ -949,6 +984,32 @@ func (s *Server) collectWithOpts(sc Scope, needPayload bool) (json.RawMessage, e
 				}
 				if cP != nil {
 					c["pucch_tx_pwr"] = math.Round(*cP*10) / 10
+				}
+				var cPl *int
+				switch {
+				case strings.Contains(rn, "5G") || strings.Contains(rn, "NR"):
+					cPl = nrPl
+				case strings.Contains(rn, "4G") || strings.Contains(rn, "LTE"):
+					cPl = ltePl
+				}
+				if cPl != nil {
+					c["path_loss_db"] = *cPl
+				}
+			}
+		}
+		if srv, ok := tel["serving"].(M); ok {
+			rn := strings.ToUpper(str(srv["rat_name"]))
+			var sPl *int
+			switch {
+			case strings.Contains(rn, "5G") || strings.Contains(rn, "NR"):
+				sPl = nrPl
+			case strings.Contains(rn, "4G") || strings.Contains(rn, "LTE"):
+				sPl = ltePl
+			}
+			if sPl != nil {
+				srv["path_loss_db"] = *sPl
+				if ex, ok := tel["extra_rf"].(M); ok {
+					ex["path_loss_db"] = *sPl
 				}
 			}
 		}

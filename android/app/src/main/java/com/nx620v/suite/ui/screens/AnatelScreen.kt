@@ -224,7 +224,10 @@ fun AnatelScreen(
     }
     val estimatedTowers = state.anatelEstimatedTowers
     val latestTaDistanceM by rememberUpdatedState(taDistanceM)
-    val latestTopTower by rememberUpdatedState(estimatedTowers.firstOrNull())
+    val latestEstimatedTowers by rememberUpdatedState(estimatedTowers)
+    val effectivePathLossDb = state.anatelLiveTa?.pathLossDb
+        ?: state.telemetry.serving?.pathLossDb
+        ?: state.telemetry.ca.pathLossDb
 
     // Selected site card
     var openedSites by remember { mutableStateOf<List<AnatelSite>>(emptyList()) }
@@ -293,10 +296,15 @@ fun AnatelScreen(
         state.antennaLon,
         taDistanceM,
         beamMassivePorts,
+        effectivePathLossDb,
         state.telemetry.serving?.operator,
         state.telemetry.serving?.ratName,
         state.telemetry.serving?.band,
+        state.telemetry.serving?.freqMhz,
+        state.telemetry.serving?.dlBwMhz,
         state.telemetry.ca.rfBand,
+        state.telemetry.ca.combo,
+        state.telemetry.ca.isEndc,
     ) {
         if (!state.anatelAutoEstimate || st.totalSites <= 0) return@LaunchedEffect
         val aLat = state.antennaLat.toDoubleOrNull() ?: return@LaunchedEffect
@@ -421,7 +429,7 @@ fun AnatelScreen(
                 val aLon = state.antennaLon.toDoubleOrNull()
                 layer.setAntenna(loaded, aLat, aLon)
                 layer.setTaRing(loaded, aLat, aLon, latestTaDistanceM)
-                layer.setEstimatedLink(loaded, aLat, aLon, latestTopTower?.lat, latestTopTower?.lon)
+                layer.setEstimatedLinks(loaded, aLat, aLon, latestEstimatedTowers)
                 fetchViewport()
             }
         }
@@ -438,7 +446,7 @@ fun AnatelScreen(
             val aLon = state.antennaLon.toDoubleOrNull()
             layer.setAntenna(loaded, aLat, aLon)
             layer.setTaRing(loaded, aLat, aLon, latestTaDistanceM)
-            layer.setEstimatedLink(loaded, aLat, aLon, latestTopTower?.lat, latestTopTower?.lon)
+            layer.setEstimatedLinks(loaded, aLat, aLon, latestEstimatedTowers)
             layer.setFocus(loaded, latestSelectedSite, latestSelectedTech, map.cameraPosition.zoom)
             if (state.anatelClusters.isNotEmpty()) {
                 layer.setClusters(loaded, state.anatelClusters, map.cameraPosition.zoom)
@@ -472,8 +480,7 @@ fun AnatelScreen(
         val aLon = state.antennaLon.toDoubleOrNull()
         layer.setAntenna(s, aLat, aLon)
         layer.setTaRing(s, aLat, aLon, taDistanceM)
-        val topTw = estimatedTowers.firstOrNull()
-        layer.setEstimatedLink(s, aLat, aLon, topTw?.lat, topTw?.lon)
+        layer.setEstimatedLinks(s, aLat, aLon, estimatedTowers)
     }
 
     // Push focused site highlight & sector petals
@@ -932,7 +939,21 @@ fun AnatelScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Torres Prováveis", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("Torres Prováveis", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        val conf = estimatedTowers.firstOrNull()?.confidence.orEmpty()
+                        if (conf.isNotEmpty()) {
+                            val (confLabel, confColor) = when (conf) {
+                                "high" -> "Alta" to sem.success
+                                "medium" -> "Média" to SEI_AMBER
+                                else -> "Empate" to TA_CYAN
+                            }
+                            StatusPill(confLabel, confColor)
+                        }
+                    }
                     if (effectiveTa.distanceM != null) {
                         val taBadge = if (effectiveTa.ta != null) {
                             "TA ${effectiveTa.ta} · ~${effectiveTa.distanceM.roundToInt()} m"
@@ -947,6 +968,7 @@ fun AnatelScreen(
                     srv?.operator?.takeIf { it.isNotBlank() && it != "-" },
                     srv?.ratName?.takeIf { it.isNotBlank() && it != "-" } ?: state.telemetry.techBadge.takeIf { it.isNotBlank() },
                     srv?.band?.takeIf { it.isNotBlank() && it != "-" } ?: state.telemetry.ca.rfBand?.takeIf { it.isNotBlank() },
+                    effectivePathLossDb?.let { "PL $it dB" },
                     beamMassivePorts?.let { "mMIMO ${it}P" },
                     effectiveTa.source?.takeIf { it.isNotBlank() }?.let { "fonte: $it" },
                 ).joinToString(" · ")
@@ -1046,6 +1068,7 @@ fun AnatelScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun EstimatedTowerRow(
     rank: Int,
@@ -1053,12 +1076,17 @@ private fun EstimatedTowerRow(
     onClick: () -> Unit,
 ) {
     val opCol = remember(tower.entity) { Color(AndroidColor.parseColor(AnatelMapLayer.entityColorHex(tower.entity))) }
+    val isSecondaryLinked = rank in 2..3 && tower.confidence != "high" && tower.probabilityPct >= 15
     Surface(
         shape = RoundedCornerShape(12.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
         border = BorderStroke(
             1.dp,
-            if (rank == 1) TA_CYAN.copy(alpha = 0.65f) else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+            when {
+                rank == 1 -> SEI_AMBER.copy(alpha = 0.75f)
+                isSecondaryLinked -> TA_CYAN.copy(alpha = 0.55f)
+                else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+            },
         ),
         modifier = Modifier
             .fillMaxWidth()
@@ -1078,7 +1106,11 @@ private fun EstimatedTowerRow(
                     style = MaterialTheme.typography.labelMedium,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
-                    color = if (rank == 1) TA_CYAN else MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = when {
+                        rank == 1 -> SEI_AMBER
+                        isSecondaryLinked -> TA_CYAN
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
                 )
                 Box(Modifier.size(10.dp).clip(CircleShape).background(opCol))
                 Text(
@@ -1090,8 +1122,13 @@ private fun EstimatedTowerRow(
                     modifier = Modifier.weight(1f),
                 )
                 StatusPill(
-                    text = String.format(Locale.US, "%.0f pts", tower.score),
-                    color = if (rank == 1) TA_CYAN else MaterialTheme.colorScheme.primary,
+                    text = if (tower.probabilityPct > 0 || tower.confidence.isNotEmpty()) "${tower.probabilityPct}%" else String.format(Locale.US, "%.0f pts", tower.score),
+                    color = when {
+                        rank == 1 && tower.confidence == "high" -> Color(0xFF16A34A)
+                        rank == 1 -> SEI_AMBER
+                        isSecondaryLinked -> TA_CYAN
+                        else -> MaterialTheme.colorScheme.primary
+                    },
                 )
             }
             Row(
@@ -1117,29 +1154,35 @@ private fun EstimatedTowerRow(
                     fontWeight = FontWeight.SemiBold,
                 )
             }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (tower.bandsText.isNotBlank()) {
-                    Text(
-                        text = tower.bandsText,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
+            if (tower.bandsText.isNotBlank() || tower.isSei) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (tower.bandsText.isNotBlank()) {
+                        Text(
+                            text = tower.bandsText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    if (tower.isSei) {
+                        StatusPill(if (tower.seiUpgrade) "SEI+" else "SEI", SEI_AMBER)
+                    }
                 }
-                if (tower.matchedBand) {
-                    StatusPill("Banda OK", MaterialTheme.colorScheme.primary)
-                }
-                if (tower.hasMassiveMimo) {
-                    StatusPill("mMIMO", MaterialTheme.colorScheme.tertiary)
-                }
-                if (tower.isSei) {
-                    StatusPill(if (tower.seiUpgrade) "SEI Up" else "SEI", SEI_AMBER)
+            }
+            if (tower.reasons.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    tower.reasons.forEach { reason ->
+                        StatusPill(reason, MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
             }
         }

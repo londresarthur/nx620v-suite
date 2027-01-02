@@ -107,6 +107,7 @@ func packBins() int {
 
 	writeGzip(filepath.Join("assets", "bin", "nx_netload"), "nx_netload.gz", true)
 	writeGzip(filepath.Join("assets", "bin", "nx_speedd"), "nx_speedd.gz", true)
+	writeGzip(filepath.Join("assets", "bin", "wps_wake.ko"), "wps_wake.ko.gz", true)
 
 	// Required E0 kernel bridge (.ko) + ABI metadata from assets/bin/
 	// (with optional local override from ../data/precal/ when testing a custom firmware build).

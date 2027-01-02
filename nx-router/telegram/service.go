@@ -112,6 +112,16 @@ func (s *Service) Busy() bool {
 	return s.bot != nil && s.bot.busy.Load()
 }
 
+// Notify envia um aviso assincrono ao dono no Telegram se o bot estiver ativo com avisos ligados.
+func (s *Service) Notify(pt, en string) {
+	s.mu.Lock()
+	b := s.bot
+	s.mu.Unlock()
+	if b != nil && s.st.Get().Alerts {
+		b.tell(pt, en)
+	}
+}
+
 func (s *Service) idleLocked(l Lang) error {
 	if s.bot != nil && s.bot.busy.Load() {
 		return UserError(l.T("O bot está no meio de uma mudança de rede. Tente de novo em alguns minutos.", "The bot is in the middle of a network change. Try again in a few minutes."))

@@ -1,6 +1,14 @@
 package com.nx620v.suite.core
 
+import com.nx620v.suite.data.AnatelBandInfo
+import com.nx620v.suite.data.AnatelCarrier
+import com.nx620v.suite.data.AnatelRruInfo
+import com.nx620v.suite.data.AnatelSector
+import com.nx620v.suite.data.AnatelSite
+import com.nx620v.suite.data.AnatelTechInfo
+import com.nx620v.suite.data.anatel.ActiveCarrierObs
 import com.nx620v.suite.data.anatel.LocalAnatelStore
+import com.nx620v.suite.data.anatel.ServingRfObservation
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
@@ -376,5 +384,235 @@ class NxRouterThinClientTest {
         assertEquals(20.0, LocalAnatelStore.angularDiffDeg(350.0, 10.0), 0.001)
         assertEquals(90.0, LocalAnatelStore.bearingDeg(0.0, 0.0, 0.0, 1.0), 0.1)
         assertEquals(111.19, LocalAnatelStore.haversineKm(0.0, 0.0, 1.0, 0.0), 0.2)
+    }
+
+    @Test
+    fun bayesianEstimatorHandlesTieCaDisambiguationAndOutdated4gBw() {
+        val userLat = -23.9545
+        val userLon = -46.3812
+        val nrCarrier100 = listOf(AnatelCarrier(centerMhz = 3450.0, bwMhz = 100.0, lowMhz = 3400.0, highMhz = 3500.0, nrMode = "SA-NSA"))
+        val mMimoRru = AnatelRruInfo(vendor = "Ericsson", mimo = "64x64", massive = true)
+
+        val siteSouth = AnatelSite(
+            stationId = 568696166L, entity = "TELEFONICA BRASIL S.A.", city = "São Vicente", uf = "SP",
+            address = "Sul", lat = -23.95941, lon = -46.38197, bandsText = "B7 B28 n78", vendors = "Ericsson", hasMassiveMimo = true,
+            techs = listOf(
+                AnatelTechInfo(
+                    tech = "NR",
+                    bands = listOf(AnatelBandInfo(band = "78", powerW = 200.0, rruInfo = mMimoRru, nrMode = "SA-NSA", carriers = nrCarrier100)),
+                    sectors = listOf(
+                        AnatelSector(azimuthDeg = 10, beamwidthDeg = 65.0, heightM = 31.0, bands = listOf("78")),
+                        AnatelSector(azimuthDeg = 145, beamwidthDeg = 65.0, heightM = 31.0, bands = listOf("78")),
+                        AnatelSector(azimuthDeg = 270, beamwidthDeg = 65.0, heightM = 31.0, bands = listOf("78")),
+                    ),
+                ),
+                AnatelTechInfo(
+                    tech = "LTE",
+                    bands = listOf(
+                        AnatelBandInfo(band = "7", carriers = listOf(AnatelCarrier(2680.0, 10.0, 2675.0, 2685.0))),
+                        AnatelBandInfo(band = "28", carriers = listOf(AnatelCarrier(788.0, 10.0, 783.0, 793.0))),
+                    ),
+                    sectors = listOf(
+                        // B28 points North (10°), B7 points East (90°) — tests band-filtered sector selection!
+                        AnatelSector(azimuthDeg = 10, beamwidthDeg = 65.0, heightM = 29.0, bands = listOf("28")),
+                        AnatelSector(azimuthDeg = 90, beamwidthDeg = 65.0, heightM = 24.0, bands = listOf("7")),
+                    ),
+                ),
+            ),
+        )
+        val siteEast = AnatelSite(
+            stationId = 396836674L, entity = "TELEFONICA BRASIL S.A.", city = "São Vicente", uf = "SP",
+            address = "Leste", lat = -23.95466, lon = -46.37499, bandsText = "B3 B7 B28 n78", vendors = "Ericsson", hasMassiveMimo = true,
+            techs = listOf(
+                AnatelTechInfo(
+                    tech = "NR",
+                    bands = listOf(AnatelBandInfo(band = "78", powerW = 200.0, rruInfo = mMimoRru, nrMode = "SA-NSA", carriers = nrCarrier100)),
+                    sectors = listOf(
+                        AnatelSector(azimuthDeg = 150, beamwidthDeg = 65.0, heightM = 31.0, bands = listOf("78")),
+                        AnatelSector(azimuthDeg = 250, beamwidthDeg = 65.0, heightM = 31.0, bands = listOf("78")),
+                        AnatelSector(azimuthDeg = 340, beamwidthDeg = 65.0, heightM = 31.0, bands = listOf("78")),
+                    ),
+                ),
+                AnatelTechInfo(
+                    tech = "LTE",
+                    bands = listOf(
+                        AnatelBandInfo(band = "3", carriers = listOf(AnatelCarrier(1865.0, 10.0, 1860.0, 1870.0))),
+                        AnatelBandInfo(band = "7", carriers = listOf(AnatelCarrier(2680.0, 20.0, 2670.0, 2690.0))),
+                        AnatelBandInfo(band = "28", carriers = listOf(AnatelCarrier(788.0, 10.0, 783.0, 793.0))),
+                    ),
+                    sectors = listOf(
+                        AnatelSector(azimuthDeg = 250, beamwidthDeg = 65.0, heightM = 29.0, bands = listOf("3", "7", "28")),
+                    ),
+                ),
+            ),
+        )
+        val siteNorth = AnatelSite(
+            stationId = 1012603293L, entity = "TELEFONICA BRASIL S.A.", city = "Santos", uf = "SP",
+            address = "Norte", lat = -23.94929, lon = -46.38165, bandsText = "B7 B28 n78", vendors = "Ericsson", hasMassiveMimo = true,
+            techs = listOf(
+                AnatelTechInfo(
+                    tech = "NR",
+                    bands = listOf(AnatelBandInfo(band = "78", powerW = 200.0, rruInfo = mMimoRru, nrMode = "SA-NSA", carriers = nrCarrier100)),
+                    sectors = listOf(
+                        AnatelSector(azimuthDeg = 110, beamwidthDeg = 65.0, heightM = 29.0, bands = listOf("78")),
+                        AnatelSector(azimuthDeg = 220, beamwidthDeg = 65.0, heightM = 29.0, bands = listOf("78")),
+                        AnatelSector(azimuthDeg = 330, beamwidthDeg = 65.0, heightM = 29.0, bands = listOf("78")),
+                    ),
+                ),
+                AnatelTechInfo(
+                    tech = "LTE",
+                    bands = listOf(
+                        AnatelBandInfo(band = "7", carriers = listOf(AnatelCarrier(2680.0, 20.0, 2670.0, 2690.0))),
+                        AnatelBandInfo(band = "28", carriers = listOf(AnatelCarrier(788.0, 10.0, 783.0, 793.0))),
+                    ),
+                    sectors = listOf(
+                        AnatelSector(azimuthDeg = 220, beamwidthDeg = 65.0, heightM = 29.0, bands = listOf("7", "28")),
+                    ),
+                ),
+            ),
+        )
+        val siteFar = AnatelSite(
+            stationId = 2678969L, entity = "TELEFONICA BRASIL S.A.", city = "São Vicente", uf = "SP",
+            address = "Longe", lat = -23.94878, lon = -46.39118, bandsText = "B3 B7 B28 n78", vendors = "Ericsson", hasMassiveMimo = true,
+            techs = siteEast.techs,
+        )
+
+        // 1. Pure 5G SA n78 at TA=585.9m: South, East & North are all plausible (tie), Far (~1.2km) eliminated
+        val saRes = LocalAnatelStore.scoreServingTowerCandidates(
+            listOf(siteSouth, siteEast, siteNorth, siteFar),
+            userLat,
+            userLon,
+            ServingRfObservation(
+                operator = "Vivo",
+                tech = "5G (NR)",
+                nrMode = "SA",
+                primaryBand = "n78",
+                primaryFreqMhz = 3430.56,
+                primaryBwMhz = 100.0,
+                taDistanceM = 585.9,
+                taTech = "NR",
+                taScsKhz = 30,
+                pathLossDb = 103.0,
+                beamPorts = 32,
+                beamMassiveMimo = true,
+            ),
+        )
+        assertEquals(4, saRes.size)
+        assertEquals(568696166L, saRes[0].stationId)
+        assertEquals("tie", saRes[0].confidence)
+        assertTrue(saRes[1].probabilityPct >= 20)
+        assertTrue(saRes[2].probabilityPct >= 15)
+        assertTrue(saRes[3].probabilityPct <= 1)
+
+        // 2. EN-DC with B3+B7+n78 disambiguates in favor of East (only close site with B3)
+        val endcRes = LocalAnatelStore.scoreServingTowerCandidates(
+            listOf(siteSouth, siteEast, siteNorth, siteFar),
+            userLat,
+            userLon,
+            ServingRfObservation(
+                operator = "Vivo",
+                tech = "5G (NR)",
+                nrMode = "NSA",
+                primaryBand = "n78",
+                primaryFreqMhz = 3430.56,
+                primaryBwMhz = 100.0,
+                carriers = listOf(
+                    ActiveCarrierObs(tech = "LTE", band = "B3", bwMhz = 20.0), // live 20MHz vs Anatel 10MHz!
+                    ActiveCarrierObs(tech = "LTE", band = "B7", bwMhz = 20.0),
+                ),
+                taDistanceM = 585.9,
+                taTech = "NR",
+                taScsKhz = 30,
+                pathLossDb = 103.0,
+                beamPorts = 32,
+                beamMassiveMimo = true,
+            ),
+        )
+        assertEquals(396836674L, endcRes[0].stationId)
+        assertTrue(endcRes[0].probabilityPct > endcRes[1].probabilityPct)
+
+        // 3. Band-filtered sector bugfix: on LTE B7, siteSouth's B7 sector points 90° (away from user),
+        // while siteEast's B7 sector points 250° (toward user) — siteEast wins clearly!
+        val lteB7Res = LocalAnatelStore.scoreServingTowerCandidates(
+            listOf(siteSouth, siteEast),
+            userLat,
+            userLon,
+            ServingRfObservation(
+                operator = "Vivo",
+                tech = "4G (LTE)",
+                primaryBand = "B7",
+                primaryFreqMhz = 2680.0,
+                primaryBwMhz = 20.0,
+                taDistanceM = 585.9,
+                taTech = "LTE",
+            ),
+        )
+        assertEquals(396836674L, lteB7Res[0].stationId)
+        assertEquals(250.0, lteB7Res[0].bestSectorAz!!, 0.1)
+        // siteSouth must NOT have used its B28 10° sector for LTE B7
+        assertEquals(90.0, lteB7Res[1].bestSectorAz!!, 0.1)
+    }
+
+    @Test
+    fun parseHardwareMapsSleepStatusAndLastRecord() {
+        val raw = json.parseToJsonElement(
+            """
+            {
+              "sleep": {
+                "s3_supported": true,
+                "rtc_supported": true,
+                "wps_wake_ready": true,
+                "sleeping": false,
+                "transitioning": false,
+                "max_timer_days": 90,
+                "last_sleep": {
+                  "level": "s3_fast",
+                  "level_label": "S3 Rápido (CFUN=4)",
+                  "duration_sec": 860.0,
+                  "wake_reason": "wps",
+                  "wifi_sec": 9.1,
+                  "pdn_sec": 16.1,
+                  "pdn_ok": true
+                }
+              }
+            }
+            """.trimIndent(),
+        ).jsonObject
+
+        val hw = NxRouterJsonMapper.parseHardware(raw)
+        assertTrue(hw.sleep.s3Supported)
+        assertTrue(hw.sleep.rtcSupported)
+        assertTrue(hw.sleep.wpsWakeReady)
+        assertEquals(90, hw.sleep.maxTimerDays)
+        assertEquals("s3_fast", hw.sleep.lastSleep?.level)
+        assertEquals("wps", hw.sleep.lastSleep?.wakeReason)
+        assertEquals(16.1, hw.sleep.lastSleep!!.pdnSec, 0.01)
+    }
+
+    @Test
+    fun parseQuickDiagMapsChecksAndVerdict() {
+        val raw = json.parseToJsonElement(
+            """
+            {
+              "ok": true,
+              "tone": "success",
+              "verdict": "Conectividade saudável.",
+              "total_ms": 1350,
+              "checked_at": 1700000000,
+              "checks": [
+                {"id": "ipv4", "name": "IPv4 (1.1.1.1)", "status": "ok", "ms": 22.5, "detail": "0% perda"},
+                {"id": "dns", "name": "DNS (cloudflare.com)", "status": "ok", "ms": 14.0, "detail": "A + AAAA resolvidos"}
+              ]
+            }
+            """.trimIndent(),
+        ).jsonObject
+
+        val diag = NxRouterJsonMapper.parseQuickDiag(raw)
+        assertTrue(diag.ok)
+        assertEquals("success", diag.tone)
+        assertEquals(1350L, diag.totalMs)
+        assertEquals(2, diag.checks.size)
+        assertEquals("ipv4", diag.checks[0].id)
+        assertEquals(22.5, diag.checks[0].ms!!, 0.01)
     }
 }

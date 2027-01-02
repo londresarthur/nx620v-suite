@@ -725,6 +725,36 @@ func (s *Server) routes(mux *http.ServeMux) {
 
 	// Hardware
 	at("GET /api/hw/leds", func(r *http.Request) (any, error) { l, err := m.leds(); return M{"leds": l}, err })
+	at("GET /api/power/sleep", func(r *http.Request) (any, error) {
+		if s.sleep == nil {
+			return M{"s3_supported": false, "wps_wake_ready": false, "sleeping": false}, nil
+		}
+		return s.sleep.Status(), nil
+	})
+	at("POST /api/power/sleep", func(r *http.Request) (any, error) {
+		if s.sleep == nil {
+			return nil, badRequest("Serviço de suspensão indisponível.")
+		}
+		var q struct {
+			Level    string `json:"level"`
+			TimerSec int    `json:"timer_sec"`
+			Source   string `json:"source"`
+		}
+		if err := decode(r, &q, "level"); err != nil {
+			return nil, err
+		}
+		return s.sleep.StartSleep(q.Level, q.TimerSec, or(q.Source, "ui"))
+	})
+	at("POST /api/power/wake", func(r *http.Request) (any, error) {
+		if s.sleep == nil {
+			return M{"ok": true, "already_awake": true}, nil
+		}
+		var q struct {
+			Reason string `json:"reason"`
+		}
+		_ = decode(r, &q)
+		return s.sleep.Wake(or(q.Reason, "manual"))
+	})
 	at("GET /api/hw/history", func(r *http.Request) (any, error) {
 		if s.hwHist == nil {
 			return M{"interval_s": 5, "capacity": 0, "count": 0, "vsys_stats": M{}, "samples": []hwSample{}}, nil
@@ -751,6 +781,8 @@ func (s *Server) routes(mux *http.ServeMux) {
 	act("POST /api/hw/mobiledog", func(r *http.Request) (any, error) { return m.mobiledog(query(r, "action", "")) })
 	at("GET /api/hw/hwnat", func(r *http.Request) (any, error) { return raw(m.hwnat(query(r, "view", "binded"))) })
 	at("GET /api/hw/interfaces", func(r *http.Request) (any, error) { return raw(m.run("/sbin/ifconfig -a 2>&1", 20)) })
+	at("GET /api/net/quick-check", func(r *http.Request) (any, error) { return s.runQuickDiag(r.Context()), nil })
+	at("POST /api/net/quick-check", func(r *http.Request) (any, error) { return s.runQuickDiag(r.Context()), nil })
 	at("GET /api/hw/wifi", func(r *http.Request) (any, error) {
 		o, err := M{}, error(nil)
 		s.api.Session(func(dm dmFunc) {

@@ -43,6 +43,7 @@ import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.MonitorHeart
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PhoneInTalk
 import androidx.compose.material.icons.filled.PlayArrow
@@ -118,8 +119,12 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.nx620v.suite.core.LocalNetworkPermission
+import com.nx620v.suite.data.QuickDiagResultInfo
 import com.nx620v.suite.data.UpdateRelease
 import com.nx620v.suite.data.UpdateStatus
+import com.nx620v.suite.ui.theme.SignalFair
+import com.nx620v.suite.ui.theme.SignalGood
+import java.util.Locale
 import com.nx620v.suite.ui.Destination
 import com.nx620v.suite.ui.MainViewModel
 import com.nx620v.suite.ui.components.DangerConfirmDialog
@@ -313,6 +318,16 @@ fun NX620vApp(
             snackbarHostState.showSnackbar(msg)
             vm.clearSnackbar()
         }
+    }
+
+    if (state.quickDiagOpen) {
+        QuickDiagDialog(
+            loading = state.quickDiagLoading,
+            result = state.quickDiagResult,
+            error = state.quickDiagError,
+            onRetest = { vm.runQuickDiag() },
+            onDismiss = { vm.closeQuickDiag() },
+        )
     }
 
     if (state.showSettingsDialog) {
@@ -1171,6 +1186,16 @@ fun NX620vApp(
                                     .padding(end = 4.dp)
                                     .clickable { vm.openSettings(true) },
                             )
+                            IconButton(
+                                onClick = { vm.openQuickDiag() },
+                                enabled = state.connected,
+                            ) {
+                                Icon(
+                                    Icons.Filled.MonitorHeart,
+                                    contentDescription = "Diagnóstico rápido",
+                                    tint = if (state.connected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                             IconButton(onClick = { vm.togglePolling() }) {
                                 Icon(
                                     if (state.pollingPaused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
@@ -1394,4 +1419,145 @@ private fun LocalNetworkPermissionBanner(
             }
         }
     }
+}
+
+@Composable
+private fun QuickDiagDialog(
+    loading: Boolean,
+    result: QuickDiagResultInfo?,
+    error: String?,
+    onRetest: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "Diagnóstico Rápido",
+                fontWeight = FontWeight.SemiBold,
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (loading) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    Text(
+                        text = "Testando IPv4, IPv6, DNS, HTTPS e MTU em paralelo…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else if (!error.isNullOrBlank()) {
+                    Text(
+                        text = error,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                } else if (result != null) {
+                    val toneColor = when (result.tone) {
+                        "success" -> SignalGood
+                        "warning" -> SignalFair
+                        else -> SignalPoor
+                    }
+                    Surface(
+                        color = toneColor.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = result.verdict,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (result.totalMs > 0) {
+                                Text(
+                                    text = String.format(Locale.US, "%.1f s", result.totalMs / 1000.0),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(start = 8.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            result.checks.forEachIndexed { idx, chk ->
+                                if (idx > 0) {
+                                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = chk.name,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        if (chk.detail.isNotBlank()) {
+                                            Text(
+                                                text = chk.detail,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            text = chk.ms?.let { "${it.toInt()} ms" } ?: "--",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        val (pillTxt, pillCol) = when (chk.status) {
+                                            "ok" -> "OK" to SignalGood
+                                            "warn" -> "AVISO" to SignalFair
+                                            else -> "FALHA" to SignalPoor
+                                        }
+                                        StatusPill(text = pillTxt, color = pillCol)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onRetest, enabled = !loading) {
+                Text(if (loading) "Testando…" else "Testar novamente")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Fechar")
+            }
+        },
+    )
 }

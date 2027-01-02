@@ -657,6 +657,447 @@ export async function clearLocalAnatelDb(): Promise<void> {
   db.close();
 }
 
+export interface ActiveCarrierObs {
+  tech: string;
+  band: string;
+  freqMhz?: number | null;
+  bwMhz?: number | null;
+}
+
+export interface ServingRfObservation {
+  operator: string;
+  tech: string;
+  nrMode?: 'SA' | 'NSA' | '';
+  primaryBand: string;
+  primaryFreqMhz?: number | null;
+  primaryBwMhz?: number | null;
+  carriers?: ActiveCarrierObs[];
+  taDistanceM?: number | null;
+  taTech?: string;
+  taScsKhz?: number | null;
+  pathLossDb?: number | null;
+  rsrpDbm?: number | null;
+  beamPorts?: number | null;
+  beamMassiveMimo?: boolean;
+  servingRi?: number | null;
+  strongSameFreqNeighborDeltaDb?: number | null;
+}
+
+export type TowerConfidence = 'high' | 'medium' | 'tie';
+
+function extractBandNums(raw: string): string[] {
+  return (raw || '').match(/\d+/g) || [];
+}
+
+function approxBandFreqMhz(bandNum: string): number | null {
+  switch (bandNum) {
+    case '28': return 760;
+    case '5': return 875;
+    case '8': return 945;
+    case '3': return 1840;
+    case '1': return 2140;
+    case '40': return 2350;
+    case '7': case '38': return 2650;
+    case '78': case '77': return 3500;
+    case '258': return 26000;
+    default: return null;
+  }
+}
+
+function siteHasBandInSeiUpgrade(site: AnatelSiteRecord, techCode: string, bandNums: string[]): boolean {
+  if (!site.sei_upgrade || !site.sei_upgraded_bands?.length || !bandNums.length) return false;
+  const tcUp = (techCode || '').toUpperCase();
+  for (const raw of site.sei_upgraded_bands) {
+    const u = raw.toUpperCase();
+    const parts = u.split(':');
+    if (parts.length === 2 && tcUp && parts[0] !== tcUp) continue;
+    const nums = extractBandNums(parts.length === 2 ? parts[1] : u);
+    if (nums.some((n) => bandNums.includes(n))) return true;
+  }
+  return false;
+}
+
+function taStepMeters(taTech: string, scsKhz: number | null | undefined, fallbackTech: string): number {
+  const t = normalizeTechCode(taTech || fallbackTech);
+  if (t === 'NR') {
+    const scs = scsKhz && scsKhz > 0 ? scsKhz : 30;
+    if (scs <= 15) return 78.12;
+    if (scs <= 30) return 39.06;
+    return 19.53;
+  }
+  if (t === 'GSM') return 553.85;
+  return 78.12;
+}
+
+function horizontalAtten3gppDb(azDiffDeg: number, beamwidthDeg: number): number {
+  const hpbw = Math.max(30, Math.min(120, beamwidthDeg || 65));
+  return Math.min(12.0 * Math.pow(azDiffDeg / hpbw, 2), 25.0);
+}
+
+/**
+ * Bayesian log-likelihood serving-tower estimator (Phase 1).
+ * Uses continuous asymmetric TA, band-filtered 3GPP TR 38.901 horizontal antenna pattern,
+ * physical L1 path-loss bounds (FSPL vs 3GPP UMa NLOS), defensive multi-carrier RF fingerprinting
+ * (no penalty for outdated 4G Anatel bandwidths), granular mMIMO ports, and Softmax probabilities.
+ */
+export function scoreServingTowerCandidates(
+  sites: AnatelSiteRecord[],
+  userLat: number,
+  userLon: number,
+  obs: ServingRfObservation,
+) {
+  if (!sites.length) return [];
+
+  const techNorm = normalizeTechCode(obs.tech);
+  const opKey = obs.operator ? normalizeOperatorKey(obs.operator) : '';
+  const primaryNums = extractBandNums(obs.primaryBand);
+  const primarySet = new Set(primaryNums);
+  const taM = obs.taDistanceM != null && Number.isFinite(obs.taDistanceM) && obs.taDistanceM >= 0 ? obs.taDistanceM : null;
+  const plDb = obs.pathLossDb != null && Number.isFinite(obs.pathLossDb) && obs.pathLossDb >= 45 && obs.pathLossDb <= 175
+    ? obs.pathLossDb
+    : null;
+  const freqMhz =
+    (obs.primaryFreqMhz != null && obs.primaryFreqMhz > 200 ? obs.primaryFreqMhz : null) ??
+    (primaryNums.length ? approxBandFreqMhz(primaryNums[0]) : null);
+  const primaryBwMhz = obs.primaryBwMhz != null && obs.primaryBwMhz > 0 ? obs.primaryBwMhz : null;
+  const stepM = taStepMeters(obs.taTech || '', obs.taScsKhz, techNorm);
+  const beamPorts = obs.beamPorts != null && obs.beamPorts > 0 ? obs.beamPorts : null;
+  const beamMassive = Boolean(obs.beamMassiveMimo || (beamPorts != null && beamPorts >= 16));
+  const nearLosFromTa =
+    taM != null && taM >= 30 && plDb != null && freqMhz != null
+      ? plDb - (32.44 + 20 * Math.log10(taM / 1000) + 20 * Math.log10(freqMhz)) < 12.0
+      : false;
+
+  // Deduplicate secondary CA / EN-DC bands (distinct from primary tech+band)
+  const secondaryBands: Array<{ tech: string; bandNum: string; label: string }> = [];
+  const seenSec = new Set<string>();
+  for (const c of obs.carriers || []) {
+    const cTech = normalizeTechCode(c.tech || techNorm);
+    for (const num of extractBandNums(c.band)) {
+      if (cTech === techNorm && primarySet.has(num)) continue;
+      const key = `${cTech}:${num}`;
+      if (seenSec.has(key)) continue;
+      seenSec.add(key);
+      secondaryBands.push({ tech: cTech, bandNum: num, label: c.band });
+    }
+  }
+
+  const evaluated = sites.map((s) => {
+    const distKm = haversineKm(userLat, userLon, s.lat, s.lon);
+    const distM = distKm * 1000;
+    const brg = bearingDeg(userLat, userLon, s.lat, s.lon);
+    const towerToUser = bearingDeg(s.lat, s.lon, userLat, userLon);
+
+    let ll = 0;
+    const reasons: string[] = [];
+
+    // 1. Distance prior (gentle when TA is available so TA governs range)
+    ll += taM != null ? -0.18 * distKm : Math.max(-8.0, -0.55 * distKm);
+
+    // 2. Operator match (soft bonus so RAN-sharing fallbacks still rank cleanly)
+    if (opKey) {
+      if (normalizeOperatorKey(s.entity) === opKey) ll += 1.8;
+    }
+
+    // Inspect technologies, bands, carriers, RRU MIMO, and band-filtered sectors
+    let matchedTech = false;
+    let matchedPrimaryBand = false;
+    let matchedPrimaryViaSei = false;
+    let matchedPrimaryMassive = false;
+    let matchedPrimary32Plus = false;
+    let matchedFreq = false;
+    let matchedBw = false;
+    let nrBwDiverged = false;
+    let sawSaSupport = false;
+    let sawOnlyNsa = false;
+
+    // Band-specific sectors take priority over generic tech sectors (fixes B28 vs B7 sector mix-up)
+    let bestBandAzDiff = 180;
+    let bestBandBw = 65;
+    let bestBandAz: number | null = null;
+    let secondBandAzDiff = 180;
+
+    let bestAnyAzDiff = 180;
+    let bestAnyBw = 65;
+    let bestAnyAz: number | null = null;
+    let secondAnyAzDiff = 180;
+
+    let maxTechHeightM = 0;
+    let sawHeight = false;
+
+    for (const tc of s.techs || []) {
+      const okTech = !techNorm || tc.tech === techNorm;
+      if (techNorm && tc.tech === techNorm) matchedTech = true;
+
+      if (okTech) {
+        for (const b of tc.bands || []) {
+          const bNums = extractBandNums(b.band);
+          const isPrimaryHit = primarySet.size > 0 && bNums.some((n) => primarySet.has(n));
+          if (isPrimaryHit) {
+            matchedPrimaryBand = true;
+            if (b.rru_info?.massive) matchedPrimaryMassive = true;
+            const mimoStr = (b.rru_info?.mimo || '').toLowerCase();
+            if (mimoStr.includes('32x32') || mimoStr.includes('64x64')) matchedPrimary32Plus = true;
+
+            // NR SA / NSA mode hint
+            const modes = [b.nr_mode, ...(b.carriers || []).map((c) => c.nr_mode)]
+              .filter((m): m is string => Boolean(m))
+              .map((m) => m.toUpperCase());
+            if (modes.some((m) => m.includes('SA') && m !== 'NSA')) sawSaSupport = true;
+            else if (modes.length > 0 && modes.every((m) => m === 'NSA')) sawOnlyNsa = true;
+
+            // Carrier frequency & bandwidth confirmation (defensive for outdated 4G Anatel BWs)
+            for (const c of b.carriers || []) {
+              if (freqMhz != null) {
+                const inRange = c.low_mhz > 0 && c.high_mhz > 0 && freqMhz >= c.low_mhz - 5 && freqMhz <= c.high_mhz + 5;
+                const nearCenter = c.center_mhz > 0 && Math.abs(c.center_mhz - freqMhz) <= 12;
+                if (inRange || nearCenter) matchedFreq = true;
+              }
+              if (primaryBwMhz != null && c.bw_mhz > 0) {
+                if (Math.abs(c.bw_mhz - primaryBwMhz) <= 2.5) matchedBw = true;
+              }
+            }
+            if (
+              techNorm === 'NR' &&
+              primaryBwMhz != null &&
+              (b.carriers || []).some((c) => c.bw_mhz > 0) &&
+              !matchedBw
+            ) {
+              nrBwDiverged = true;
+            }
+          }
+        }
+
+        for (const sec of tc.sectors || []) {
+          if (sec.height_m != null && sec.height_m > 0) {
+            sawHeight = true;
+            if (sec.height_m > maxTechHeightM) maxTechHeightM = sec.height_m;
+          }
+          const diff = angularDiffDeg(sec.azimuth, towerToUser);
+          const bw = sec.beamwidth && sec.beamwidth > 0 ? sec.beamwidth : 65;
+
+          if (diff < bestAnyAzDiff) {
+            secondAnyAzDiff = bestAnyAzDiff;
+            bestAnyAzDiff = diff;
+            bestAnyBw = bw;
+            bestAnyAz = sec.azimuth;
+          } else if (diff < secondAnyAzDiff) {
+            secondAnyAzDiff = diff;
+          }
+
+          const secBandNums = (sec.bands || []).flatMap((sb) => extractBandNums(sb));
+          const secMatchesPrimary =
+            primarySet.size > 0 && secBandNums.length > 0 && secBandNums.some((n) => primarySet.has(n));
+          if (secMatchesPrimary) {
+            if (diff < bestBandAzDiff) {
+              secondBandAzDiff = bestBandAzDiff;
+              bestBandAzDiff = diff;
+              bestBandBw = bw;
+              bestBandAz = sec.azimuth;
+            } else if (diff < secondBandAzDiff) {
+              secondBandAzDiff = diff;
+            }
+          }
+        }
+      }
+    }
+
+    if (!matchedPrimaryBand && primaryNums.length && siteHasBandInSeiUpgrade(s, techNorm, primaryNums)) {
+      matchedPrimaryViaSei = true;
+    }
+
+    // Select band-filtered sector when available, falling back to generic tech sector
+    const useBandSec = bestBandAz != null;
+    const bestAzDiff = useBandSec ? bestBandAzDiff : bestAnyAzDiff;
+    const bestBeamwidth = useBandSec ? bestBandBw : bestAnyBw;
+    const bestSectorAz = useBandSec ? bestBandAz : bestAnyAz;
+    const secondAzDiff = useBandSec ? secondBandAzDiff : secondAnyAzDiff;
+
+    // 3. Technology & primary band RF fingerprint
+    if (techNorm) {
+      ll += matchedTech ? 1.6 : -1.2;
+    }
+    if (primarySet.size > 0) {
+      if (matchedPrimaryBand) {
+        ll += 2.6;
+        reasons.push(obs.primaryBand);
+      } else if (matchedPrimaryViaSei) {
+        ll += 1.8;
+        reasons.push(`${obs.primaryBand} SEI+`);
+      } else {
+        ll -= 1.4;
+      }
+    }
+    if (matchedFreq) ll += 0.35;
+    if (matchedBw) {
+      // Confirmation bonus only; 4G LTE NEVER penalized on mismatch (Anatel 10MHz vs live 20MHz)
+      ll += techNorm === 'NR' ? 0.4 : 0.25;
+    } else if (nrBwDiverged) {
+      ll -= 0.15;
+    }
+    if (obs.nrMode === 'SA' && techNorm === 'NR' && matchedPrimaryBand) {
+      if (sawSaSupport) ll += 0.35;
+      else if (sawOnlyNsa) ll -= 0.65;
+    }
+
+    // Secondary CA / EN-DC bands (bonus when present, very gentle penalty when missing due to Anatel lag / inter-site CA)
+    if (secondaryBands.length > 0) {
+      let caHits = 0;
+      let caDelta = 0;
+      for (const sb of secondaryBands) {
+        let hit = false;
+        for (const tc of s.techs || []) {
+          if (sb.tech && tc.tech !== sb.tech) continue;
+          if ((tc.bands || []).some((b) => extractBandNums(b.band).includes(sb.bandNum))) {
+            hit = true;
+            break;
+          }
+        }
+        if (!hit && siteHasBandInSeiUpgrade(s, sb.tech, [sb.bandNum])) hit = true;
+        if (hit) {
+          caHits++;
+          caDelta += 0.85;
+        } else {
+          caDelta -= 0.3;
+        }
+      }
+      ll += Math.max(-1.2, Math.min(2.2, caDelta));
+      if (caHits > 0) reasons.push(`CA ${caHits}/${secondaryBands.length}`);
+    }
+
+    // 4. Band-filtered 3GPP TR 38.901 horizontal antenna pattern
+    let ahDb = 0;
+    if (bestAzDiff < 180) {
+      ahDb = horizontalAtten3gppDb(bestAzDiff, bestBeamwidth);
+      ll += 2.4 - 0.14 * ahDb;
+      // Strong same-frequency neighbor relief when user sits on the seam between two sectors of this site
+      if (
+        obs.strongSameFreqNeighborDeltaDb != null &&
+        obs.strongSameFreqNeighborDeltaDb <= 6.0 &&
+        secondAzDiff <= 75
+      ) {
+        ll += 0.35;
+      }
+      reasons.push(`Az ${Math.round(bestAzDiff)}°`);
+    }
+
+    // 5. Continuous asymmetric Timing Advance likelihood
+    let taErrM: number | null = null;
+    if (taM != null) {
+      const deltaM = distM - taM;
+      taErrM = Math.round(deltaM);
+      // Multipath delays TA (taM >= distM -> deltaM <= 0); tower farther than TA is physically tighter
+      const sigPos = Math.max(95.0, 1.8 * stepM);
+      const sigNeg = nearLosFromTa ? Math.max(130.0, 2.2 * stepM) : Math.max(170.0, 2.8 * stepM);
+      const z = Math.abs(deltaM) / (deltaM >= 0 ? sigPos : sigNeg);
+      const huber = z <= 1.5 ? z * z : 3.0 * z - 2.25;
+      const lTa = Math.max(-6.5, Math.min(4.2, 4.2 - 1.6 * huber));
+      ll += lTa;
+      const sign = deltaM >= 0 ? '+' : '';
+      reasons.push(`TA ${sign}${Math.round(deltaM)}m`);
+    }
+
+    // 6. Physical Path Loss consistency (L1 path_loss_db vs FSPL & 3GPP UMa NLOS)
+    if (plDb != null && freqMhz != null) {
+      const dEff = Math.max(30.0, distM);
+      const fspl = 32.44 + 20 * Math.log10(dEff / 1000) + 20 * Math.log10(freqMhz);
+      const umaNlos = 13.54 + 39.08 * Math.log10(dEff) + 20 * Math.log10(freqMhz / 1000);
+      const plMin = fspl + 0.5 * ahDb - 6.0;
+      const plMax = umaNlos + ahDb + 14.0;
+      if (plDb < plMin) {
+        // Signal stronger than free-space physics allows at this distance
+        ll -= Math.min(4.5, 0.25 * (plMin - plDb));
+        reasons.push('PL fora');
+      } else if (plDb > plMax) {
+        // Much higher loss than expected even for NLOS
+        ll -= Math.min(2.0, 0.08 * (plDb - plMax));
+      } else if (taM == null) {
+        // Without TA, use Path Loss midpoint as a soft distance estimator
+        const plMid = 0.35 * fspl + 0.65 * umaNlos + 0.7 * ahDb;
+        const plErr = Math.abs(plDb - plMid);
+        ll += Math.max(0.2, 2.2 - 0.08 * plErr);
+        reasons.push('PL OK');
+      } else {
+        ll += 0.6;
+        reasons.push('PL OK');
+      }
+    }
+
+    // 7. Granular Beamforming CSI-RS Massive MIMO signature
+    if (beamMassive) {
+      if (s.has_massive_mimo) {
+        ll += 1.5;
+        if (matchedPrimaryMassive) ll += 0.5;
+        if (beamPorts != null && beamPorts >= 32 && matchedPrimary32Plus) ll += 0.3;
+        reasons.push(beamPorts != null && beamPorts >= 32 ? 'mMIMO 32P' : 'mMIMO');
+      } else {
+        ll -= 0.9;
+      }
+    }
+
+    // 8. Small-cell / indoor height sanity check (e.g. 4 m indoor site unlikely to serve > 400 m)
+    if (sawHeight && maxTechHeightM <= 8.0 && distM > 400) {
+      ll -= 0.9;
+    }
+
+    return {
+      ll,
+      site: s,
+      distKm,
+      brg,
+      bestSectorAz,
+      azDiffDeg: bestAzDiff < 180 ? Number(bestAzDiff.toFixed(1)) : null,
+      taErrM,
+      matchedBand: matchedPrimaryBand || matchedPrimaryViaSei,
+      reasons,
+    };
+  });
+
+  evaluated.sort((a, b) => b.ll - a.ll);
+
+  // Softmax posterior probabilities over all scored candidates
+  const maxLl = evaluated[0].ll;
+  const weights = evaluated.map((e) => Math.exp(Math.max(-40, e.ll - maxLl)));
+  const totalW = weights.reduce((acc, w) => acc + w, 0) || 1;
+  const probs = weights.map((w) => (100 * w) / totalW);
+
+  const p1 = probs[0] ?? 0;
+  const p2 = probs[1] ?? 0;
+  const gap = p1 - p2;
+  const topConfidence: TowerConfidence =
+    p1 >= 72 && gap >= 35 ? 'high' : p1 >= 52 && gap >= 20 ? 'medium' : 'tie';
+
+  return evaluated.slice(0, 15).map((e, idx) => {
+    const probPct = Math.round(probs[idx]);
+    return {
+      station_id: e.site.station_id,
+      entity: e.site.entity,
+      city: e.site.city,
+      uf: e.site.uf,
+      lat: e.site.lat,
+      lon: e.site.lon,
+      distance_km: Number(e.distKm.toFixed(2)),
+      bearing_from_user: Number(e.brg.toFixed(1)),
+      best_sector_az: e.bestSectorAz,
+      az_diff_deg: e.azDiffDeg,
+      ta_err_m: e.taErrM,
+      matched_band: e.matchedBand,
+      has_massive_mimo: Boolean(e.site.has_massive_mimo),
+      bands_text: e.site.bands_text || '',
+      score: Number(probs[idx].toFixed(1)),
+      probability_pct: probPct,
+      confidence: topConfidence,
+      reasons: e.reasons.slice(0, 5),
+      is_sei: Boolean(e.site.is_sei),
+      sei_upgrade: Boolean(e.site.sei_upgrade),
+      sei_upgraded_bands: e.site.sei_upgraded_bands || [],
+      indicative_name: e.site.indicative_name || '',
+      sei_protocol: e.site.sei_protocol || '',
+      sei_date: e.site.sei_date || '',
+    };
+  });
+}
+
 export async function estimateLocalServingTowers(
   pinCache: ClientPinCache,
   userLat: number,
@@ -667,107 +1108,36 @@ export async function estimateLocalServingTowers(
   radiusKm = 15,
   taDistanceM: number | null = null,
   beamMassiveMimo = false,
+  obsOverride?: Partial<ServingRfObservation>,
 ) {
-  const techNorm = normalizeTechCode(tech);
+  const techNorm = normalizeTechCode(obsOverride?.tech || tech);
+  const op = obsOverride?.operator ?? operator;
   // Progressive fallback so users always get useful candidates near their location.
-  let ids = pinCache.findCandidateIds(userLat, userLon, radiusKm, operator, techNorm, 150);
-  if (!ids.length) ids = pinCache.findCandidateIds(userLat, userLon, 40, operator, '', 150);
+  let ids = pinCache.findCandidateIds(userLat, userLon, radiusKm, op, techNorm, 150);
+  if (!ids.length) ids = pinCache.findCandidateIds(userLat, userLon, 40, op, '', 150);
   if (!ids.length) ids = pinCache.findCandidateIds(userLat, userLon, 40, '', '', 120);
   if (!ids.length) return [];
 
   const sites = await getLocalSitesByIds(ids);
-  const bandNums = new Set((band || '').match(/\d+/g) || []);
-
-  const scored = sites.map((s) => {
-    const distKm = haversineKm(userLat, userLon, s.lat, s.lon);
-    const distM = distKm * 1000;
-    const brg = bearingDeg(userLat, userLon, s.lat, s.lon);
-    const towerToUser = bearingDeg(s.lat, s.lon, userLat, userLon);
-
-    let score = Math.max(0, 60 - distKm * 4);
-    let matchedTech = false;
-    let matchedBand = false;
-    let matchedBandMassive = false;
-    let bestAzDiff = 180;
-    let bestBeamwidth = 65;
-
-    for (const tc of s.techs || []) {
-      const okTech = !techNorm || tc.tech === techNorm;
-      if (techNorm && tc.tech === techNorm) matchedTech = true;
-      if (okTech && bandNums.size) {
-        for (const b of tc.bands || []) {
-          let bandHit = false;
-          for (const n of b.band.match(/\d+/g) || []) {
-            if (bandNums.has(n)) {
-              matchedBand = true;
-              bandHit = true;
-            }
-          }
-          if (bandHit && b.rru_info?.massive) matchedBandMassive = true;
-        }
-      }
-      if (okTech) {
-        for (const sec of tc.sectors || []) {
-          const diff = angularDiffDeg(sec.azimuth, towerToUser);
-          if (diff < bestAzDiff) {
-            bestAzDiff = diff;
-            bestBeamwidth = sec.beamwidth && sec.beamwidth > 0 ? sec.beamwidth : 65;
-          }
-        }
-      }
-    }
-    if (matchedTech) score += 20;
-    if (matchedBand) score += 35;
-
-    // Sector azimuth bonus (pointing toward user)
-    if (bestAzDiff < 180) {
-      const halfBw = bestBeamwidth / 2;
-      if (bestAzDiff <= halfBw) {
-        score += 25 * (1 - bestAzDiff / Math.max(1, halfBw * 1.5));
-      } else if (bestAzDiff <= 90) {
-        score += 8;
-      }
-    }
-
-    // Timing Advance annulus scoring (primary metric whenever TA is available)
-    if (taDistanceM != null && taDistanceM >= 0) {
-      const errM = Math.abs(distM - taDistanceM);
-      if (errM <= 120) score += 60;
-      else if (errM <= 350) score += 30;
-      else if (errM > 1500) score -= 25;
-    }
-
-    // Beamforming CSI-RS Massive MIMO signature (>= 16 ports observed in 5G)
-    if (beamMassiveMimo) {
-      if (s.has_massive_mimo) score += 20;
-      if (matchedBandMassive) score += 5;
-    }
-
-    return {
-      score,
-      tower: {
-        station_id: s.station_id,
-        entity: s.entity,
-        city: s.city,
-        uf: s.uf,
-        lat: s.lat,
-        lon: s.lon,
-        distance_km: Number(distKm.toFixed(2)),
-        bearing_from_user: Number(brg.toFixed(1)),
-        has_massive_mimo: Boolean(s.has_massive_mimo),
-        bands_text: s.bands_text || '',
-        score: Number(score.toFixed(1)),
-        is_sei: Boolean(s.is_sei),
-        sei_upgrade: Boolean(s.sei_upgrade),
-        sei_upgraded_bands: s.sei_upgraded_bands || [],
-        indicative_name: s.indicative_name || '',
-        sei_protocol: s.sei_protocol || '',
-        sei_date: s.sei_date || '',
-      },
-    };
-  });
-  scored.sort((a, b) => b.score - a.score);
-  return scored.slice(0, 15).map((x) => x.tower);
+  const obs: ServingRfObservation = {
+    operator: op,
+    tech: obsOverride?.tech || tech,
+    nrMode: obsOverride?.nrMode ?? '',
+    primaryBand: obsOverride?.primaryBand ?? band,
+    primaryFreqMhz: obsOverride?.primaryFreqMhz ?? null,
+    primaryBwMhz: obsOverride?.primaryBwMhz ?? null,
+    carriers: obsOverride?.carriers ?? [],
+    taDistanceM: obsOverride?.taDistanceM !== undefined ? obsOverride.taDistanceM : taDistanceM,
+    taTech: obsOverride?.taTech ?? '',
+    taScsKhz: obsOverride?.taScsKhz ?? null,
+    pathLossDb: obsOverride?.pathLossDb ?? null,
+    rsrpDbm: obsOverride?.rsrpDbm ?? null,
+    beamPorts: obsOverride?.beamPorts ?? null,
+    beamMassiveMimo: obsOverride?.beamMassiveMimo ?? beamMassiveMimo,
+    servingRi: obsOverride?.servingRi ?? null,
+    strongSameFreqNeighborDeltaDb: obsOverride?.strongSameFreqNeighborDeltaDb ?? null,
+  };
+  return scoreServingTowerCandidates(sites, userLat, userLon, obs);
 }
 
 /**

@@ -1,6 +1,7 @@
 package com.nx620v.suite.ui.screens
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -9,11 +10,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Air
+import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Devices
@@ -27,8 +31,13 @@ import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.SettingsEthernet
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -38,18 +47,24 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.nx620v.suite.data.SleepStatusInfo
 import com.nx620v.suite.ui.AppUiState
 import com.nx620v.suite.ui.MainViewModel
 import com.nx620v.suite.ui.components.DangerConfirmDialog
@@ -769,6 +784,16 @@ fun HardwareScreen(
             }
         }
 
+        // Suspensão & Economia (Deep Sleep S3 + Eco Conectado)
+        item {
+            SleepPowerSectionCard(
+                sleep = hw.sleep,
+                busy = state.busy,
+                onSuspend = { lvl, timerSec -> vm.startSleep(lvl, timerSec) },
+                onWake = { vm.wakeFromSleep() },
+            )
+        }
+
         // Power Actions
         item {
             SectionCard(title = "Energia & Controle RF", icon = Icons.Filled.PowerSettingsNew) {
@@ -811,5 +836,402 @@ fun HardwareScreen(
                 }
             }
         }
+    }
+}
+
+private fun formatSleepMinutesShort(totalMin: Int): String {
+    if (totalMin <= 0) return "0 min"
+    val d = totalMin / 1440
+    val h = (totalMin % 1440) / 60
+    val m = totalMin % 60
+    return buildList {
+        if (d > 0) add("${d}d")
+        if (h > 0) add("${h}h")
+        if (m > 0) add("${m}min")
+    }.joinToString(" ")
+}
+
+private fun formatSleepSecondsCompact(sec: Double): String {
+    val s = sec.toInt().coerceAtLeast(0)
+    if (s < 60) return "${s}s"
+    val d = s / 86400
+    val h = (s % 86400) / 3600
+    val m = (s % 3600) / 60
+    val remS = s % 60
+    return when {
+        d > 0 -> "${d}d ${h}h"
+        h > 0 -> "${h}h ${m}m"
+        else -> String.format(Locale.US, "%dm %02ds", m, remS)
+    }
+}
+
+private fun sleepWakeReasonLabel(reason: String): String = when (reason) {
+    "wps" -> "WPS"
+    "rtc", "timer" -> "Timer RTC"
+    "telegram" -> "Telegram"
+    "sms" -> "SMS"
+    "manual" -> "Manual"
+    "modem" -> "Modem"
+    else -> reason.ifBlank { "--" }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SleepPowerSectionCard(
+    sleep: SleepStatusInfo,
+    busy: Boolean,
+    onSuspend: (String, Int) -> Unit,
+    onWake: () -> Unit,
+) {
+    val maxDays = sleep.maxTimerDays.coerceAtLeast(1)
+    var selectedLevel by remember(sleep.s3Supported) {
+        mutableStateOf(if (sleep.s3Supported) "s3_fast" else "eco")
+    }
+    var dropdownExpanded by remember { mutableStateOf(false) }
+    var timerEnabled by remember { mutableStateOf(false) }
+    var days by remember { mutableIntStateOf(0) }
+    var hours by remember { mutableIntStateOf(1) }
+    var mins by remember { mutableIntStateOf(30) }
+    var confirmOpen by remember { mutableStateOf(false) }
+
+    val isEcoActive = sleep.sleeping && sleep.level == "eco"
+    val isS3 = selectedLevel == "s3_fast" || selectedLevel == "s3_max"
+    val totalMin = if (timerEnabled) days * 1440 + hours * 60 + mins else 0
+    val timerLabel = formatSleepMinutesShort(totalMin)
+
+    val levelLabel = when (selectedLevel) {
+        "eco" -> "Nível 1 · Eco Conectado — PDN 0 s"
+        "s3_max" -> "Nível 3 · S3 Máximo (CFUN=0) — PDN ~19 s"
+        else -> "Nível 2 · S3 Rápido (CFUN=4) — PDN ~16 s"
+    }
+    val levelName = when (selectedLevel) {
+        "eco" -> "Eco Conectado"
+        "s3_max" -> "S3 Máximo (CFUN=0)"
+        else -> "S3 Rápido (CFUN=4)"
+    }
+    val pdnBadge = when (selectedLevel) {
+        "eco" -> "PDN: 0 s · Wi-Fi ~9 s"
+        "s3_max" -> "PDN: ~19 s · Wi-Fi ~9 s"
+        else -> "PDN: ~16 s · Wi-Fi ~9 s"
+    }
+    val whatOff = when (selectedLevel) {
+        "eco" -> "Wi-Fi 2.4/5 GHz, LEDs frontais, CPU em economia"
+        "s3_max" -> "Tudo do S3 Rápido + alimentação do chip SIM"
+        else -> "CPUs (S3), Wi-Fi (PCIe), Ethernet 2.5G, LEDs, rádio 4G/5G"
+    }
+    val baseWake = if (selectedLevel == "eco") {
+        "WPS, Telegram (/acordar), SMS (ACORDAR/WAKE), cabo/VPN"
+    } else {
+        "Botão físico WPS"
+    }
+    val howWake = when {
+        isS3 && !sleep.wpsWakeReady && timerEnabled && totalMin > 0 ->
+            "Apenas Timer RTC ($timerLabel) — WPS indisponível"
+        isS3 && !sleep.wpsWakeReady ->
+            "WPS indisponível (ative o Timer RTC)"
+        timerEnabled && totalMin > 0 ->
+            "$baseWake + Timer ($timerLabel)"
+        else -> baseWake
+    }
+
+    val blockedReason = when {
+        isS3 && !sleep.s3Supported ->
+            "Suspensão S3 não suportada neste kernel — use o Nível 1 (Eco Conectado)."
+        isS3 && !sleep.wpsWakeReady && totalMin <= 0 ->
+            "WPS Wake indisponível neste kernel. Para entrar em S3 com segurança, ative o Timer RTC ou use o Nível 1 (Eco Conectado)."
+        timerEnabled && totalMin <= 0 ->
+            "Defina ao menos 1 minuto no timer."
+        else -> ""
+    }
+    val warnText = if (blockedReason.isEmpty() && isS3 && !sleep.wpsWakeReady && totalMin > 0) {
+        "Atenção: o botão WPS não acordará este firmware — o despertar dependerá apenas do Timer RTC ($timerLabel)."
+    } else ""
+
+    val canSuspend = !busy && !isEcoActive && !sleep.transitioning && blockedReason.isEmpty()
+
+    if (confirmOpen) {
+        AlertDialog(
+            onDismissRequest = { confirmOpen = false },
+            title = { Text("Entrar em $levelName?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Será desligado: $whatOff.", style = MaterialTheme.typography.bodySmall)
+                    Text("Como acordar: $howWake.", style = MaterialTheme.typography.bodySmall)
+                    Text("Retorno esperado: $pdnBadge.", style = MaterialTheme.typography.bodySmall)
+                    if (selectedLevel == "s3_max") {
+                        Text(
+                            "Atenção: CFUN=0 corta a alimentação do chip SIM. Se o SIM tiver PIN ativo, será necessário desbloqueá-lo após acordar.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SignalFair,
+                        )
+                    }
+                    if (isS3 && !sleep.wpsWakeReady && totalMin > 0) {
+                        Text(
+                            "Aviso: WPS Wake indisponível — o roteador só voltará após $timerLabel (Timer RTC).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SignalFair,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    confirmOpen = false
+                    onSuspend(selectedLevel, if (timerEnabled) totalMin * 60 else 0)
+                }) { Text("Confirmar suspensão") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmOpen = false }) { Text("Cancelar") }
+            },
+        )
+    }
+
+    SectionCard(
+        title = "Suspensão & Economia",
+        icon = Icons.Filled.Bedtime,
+        trailing = {
+            StatusPill(
+                text = if (sleep.wpsWakeReady) "WPS: Pronto" else "WPS: Indisponível",
+                color = if (sleep.wpsWakeReady) SignalGood else SignalFair,
+            )
+        },
+    ) {
+        if (isEcoActive) {
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Em Eco Conectado · Wi-Fi e LEDs off",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                        val remTxt = if (sleep.remainingSec > 0) " · Timer: ${formatSleepSecondsCompact(sleep.remainingSec.toDouble())}" else ""
+                        Text(
+                            "4G/5G, Telegram e SMS ativos$remTxt",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                        )
+                    }
+                    Button(onClick = onWake, enabled = !busy) {
+                        Text("Acordar")
+                    }
+                }
+            }
+        }
+
+        // Rótulo + ícone de ajuda (?) + badge PDN
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            NxHelpLabel(
+                text = "Nível de suspensão",
+                tip = "Nível 1 · Eco Conectado (PDN: 0 s · Wi-Fi: ~9 s): desliga Wi-Fi 2.4/5 GHz e LEDs e coloca a CPU em economia, mantendo 4G/5G e Ethernet ativos. Acorda via WPS, Telegram (/acordar), SMS (ACORDAR/WAKE), painel ou timer.\n\n" +
+                    "Nível 2 · S3 Rápido — CFUN=4 (PDN: ~16 s · Wi-Fi: ~9 s): suspensão profunda em RAM (S3). Desliga CPUs, Wi-Fi (PCIe), Ethernet 2.5G, LEDs e rádio 4G/5G, mantendo o chip SIM pronto. Acorda via botão físico WPS ou Timer RTC.\n\n" +
+                    "Nível 3 · S3 Máximo — CFUN=0 (PDN: ~19 s · Wi-Fi: ~9 s): igual ao S3 Rápido e também corta a alimentação do chip SIM (~3 s mais lento; evite se o SIM exigir PIN). Acorda via WPS ou Timer RTC.",
+            )
+            StatusPill(text = pdnBadge, color = MaterialTheme.colorScheme.primary)
+        }
+
+        // Menu dropdown de níveis
+        ExposedDropdownMenuBox(
+            expanded = dropdownExpanded,
+            onExpandedChange = { if (!isEcoActive && !busy) dropdownExpanded = !dropdownExpanded },
+        ) {
+            OutlinedTextField(
+                value = levelLabel,
+                onValueChange = {},
+                readOnly = true,
+                enabled = !isEcoActive && !busy,
+                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = dropdownExpanded) },
+                modifier = Modifier.fillMaxWidth().menuAnchor(),
+                singleLine = true,
+            )
+            ExposedDropdownMenu(
+                expanded = dropdownExpanded,
+                onDismissRequest = { dropdownExpanded = false },
+            ) {
+                DropdownMenuItem(
+                    text = { Text("Nível 1 · Eco Conectado — PDN 0 s (Telegram/SMS/WPS)") },
+                    onClick = { selectedLevel = "eco"; dropdownExpanded = false },
+                )
+                DropdownMenuItem(
+                    text = { Text("Nível 2 · S3 Rápido (CFUN=4) — PDN ~16 s (Recomendado)") },
+                    enabled = sleep.s3Supported,
+                    onClick = { selectedLevel = "s3_fast"; dropdownExpanded = false },
+                )
+                DropdownMenuItem(
+                    text = { Text("Nível 3 · S3 Máximo (CFUN=0) — PDN ~19 s (Desliga SIM)") },
+                    enabled = sleep.s3Supported,
+                    onClick = { selectedLevel = "s3_max"; dropdownExpanded = false },
+                )
+            }
+        }
+
+        // Blocos "O que desliga" e "Como acordar"
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.55f),
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text("O que desliga: $whatOff", style = MaterialTheme.typography.bodySmall)
+                Text("Como acordar: $howWake", style = MaterialTheme.typography.bodySmall)
+            }
+        }
+
+        val notice = blockedReason.ifEmpty { warnText }
+        if (notice.isNotEmpty()) {
+            Text(
+                text = notice,
+                style = MaterialTheme.typography.bodySmall,
+                color = SignalFair,
+            )
+        }
+
+        // Switch + contagem regressiva DD : HH : MM
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.45f),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Despertar por timer", style = MaterialTheme.typography.labelLarge)
+                        Text(
+                            text = when {
+                                !timerEnabled -> "Desligado — acorda apenas manualmente"
+                                totalMin > 0 -> "Acorda automaticamente em $timerLabel"
+                                else -> "Defina ao menos 1 minuto"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = timerEnabled,
+                        enabled = !isEcoActive && !busy,
+                        onCheckedChange = { timerEnabled = it },
+                    )
+                }
+
+                if (timerEnabled) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        SleepUnitPicker(
+                            label = "dias",
+                            value = days,
+                            onInc = { days = if (days >= maxDays) 0 else days + 1 },
+                            onDec = { days = if (days <= 0) maxDays else days - 1 },
+                        )
+                        Text(":", style = MaterialTheme.typography.headlineSmall, fontFamily = FontFamily.Monospace)
+                        SleepUnitPicker(
+                            label = "horas",
+                            value = hours,
+                            onInc = { hours = if (hours >= 23) 0 else hours + 1 },
+                            onDec = { hours = if (hours <= 0) 23 else hours - 1 },
+                        )
+                        Text(":", style = MaterialTheme.typography.headlineSmall, fontFamily = FontFamily.Monospace)
+                        SleepUnitPicker(
+                            label = "min",
+                            value = mins,
+                            onInc = { mins = if (mins + 5 > 59) 0 else mins + 5 },
+                            onDec = { mins = if (mins - 5 < 0) 55 else mins - 5 },
+                        )
+                    }
+                }
+            }
+        }
+
+        // Resumo discreto do último sono (sem variação térmica)
+        sleep.lastSleep?.let { last ->
+            Text(
+                text = String.format(
+                    Locale.US,
+                    "Último sono: %s · %s · %s · PDN em %.1f s",
+                    last.levelLabel.ifBlank { last.level },
+                    formatSleepSecondsCompact(last.durationSec),
+                    sleepWakeReasonLabel(last.wakeReason),
+                    last.pdnSec,
+                ),
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        Button(
+            onClick = { confirmOpen = true },
+            enabled = canSuspend,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Icon(Icons.Filled.Bedtime, contentDescription = null)
+            Text("  Suspender agora")
+        }
+    }
+}
+
+@Composable
+private fun SleepUnitPicker(
+    label: String,
+    value: Int,
+    onInc: () -> Unit,
+    onDec: () -> Unit,
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        OutlinedButton(
+            onClick = onInc,
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+            modifier = Modifier.height(30.dp),
+        ) { Text("+") }
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.width(56.dp),
+        ) {
+            Text(
+                text = String.format(Locale.US, "%02d", value),
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                textAlign = TextAlign.Center,
+            )
+        }
+        OutlinedButton(
+            onClick = onDec,
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+            modifier = Modifier.height(30.dp),
+        ) { Text("−") }
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }

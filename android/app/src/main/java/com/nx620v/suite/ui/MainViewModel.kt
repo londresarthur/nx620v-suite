@@ -26,7 +26,9 @@ import com.nx620v.suite.core.TPLinkGdprClient
 import com.nx620v.suite.data.AnatelCluster
 import com.nx620v.suite.data.AnatelSite
 import com.nx620v.suite.data.AnatelStatus
+import com.nx620v.suite.data.anatel.ActiveCarrierObs
 import com.nx620v.suite.data.anatel.LocalAnatelStore
+import com.nx620v.suite.data.anatel.ServingRfObservation
 import com.nx620v.suite.data.BandScanEntry
 import com.nx620v.suite.data.BeamformingSnapshot
 import com.nx620v.suite.data.ConfigProfileItem
@@ -43,6 +45,7 @@ import com.nx620v.suite.data.OoklaStatus
 import com.nx620v.suite.data.PhoneAccount
 import com.nx620v.suite.data.PhoneJournal
 import com.nx620v.suite.data.PhoneStatus
+import com.nx620v.suite.data.QuickDiagResultInfo
 import com.nx620v.suite.data.RankDistribution
 import com.nx620v.suite.data.RebootPromptState
 import com.nx620v.suite.data.RfModRankSample
@@ -137,6 +140,10 @@ data class AppUiState(
     val hardware: HardwareOverview = HardwareOverview(),
     val lanClients: List<LanClientInfo> = emptyList(),
     val diagOutput: String = "",
+    val quickDiagOpen: Boolean = false,
+    val quickDiagLoading: Boolean = false,
+    val quickDiagResult: QuickDiagResultInfo? = null,
+    val quickDiagError: String? = null,
     val wifi: WifiFullState = WifiFullState(),
     val txpDrop5gDbm: Int? = null,
     val txpDrop2gDbm: Int? = null,
@@ -1637,6 +1644,49 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         remoteGateway.powerAction(action)
     }
 
+    fun startSleep(level: String, timerSec: Int) = runAction(
+        "Suspensão ($level)",
+        refreshAfter = false,
+        afterAction = {
+            if (level == "eco") {
+                delay(1_200L)
+                refreshHardwareSuspend()
+            }
+        },
+    ) {
+        remoteGateway.startSleep(level, timerSec)
+    }
+
+    fun wakeFromSleep() = runAction(
+        "Acordar",
+        refreshAfter = false,
+        afterAction = { refreshHardwareSuspend() },
+    ) {
+        remoteGateway.wakeFromSleep("manual")
+    }
+
+    fun openQuickDiag() {
+        _state.update { it.copy(quickDiagOpen = true) }
+        runQuickDiag()
+    }
+
+    fun closeQuickDiag() {
+        _state.update { it.copy(quickDiagOpen = false) }
+    }
+
+    fun runQuickDiag() {
+        if (!hasLocalNetworkAccess()) return
+        viewModelScope.launch {
+            _state.update { it.copy(quickDiagLoading = true, quickDiagError = null) }
+            val res = withContext(Dispatchers.IO) { runCatching { remoteGateway.runQuickDiag() } }
+            res.onSuccess { r ->
+                _state.update { it.copy(quickDiagLoading = false, quickDiagResult = r, quickDiagError = null) }
+            }.onFailure { err ->
+                _state.update { it.copy(quickDiagLoading = false, quickDiagError = err.message ?: "Falha no diagnóstico") }
+            }
+        }
+    }
+
     // --- Starlink D2D actions ---
 
     fun activateStarlink(
@@ -3053,17 +3103,76 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     ): List<EstimatedTower> {
         val tel = _state.value.telemetry
         val srv = tel.serving
+        val ca = tel.ca
         val op = srv?.operator.orEmpty()
         val tech = srv?.ratName?.takeIf { it.isNotBlank() && it != "-" }
             ?: tel.ratActiveName.takeIf { it.isNotBlank() && it != "-" }
             ?: tel.techBadge
         val band = srv?.band?.takeIf { it.isNotBlank() && it != "-" }
-            ?: tel.ca.rfBand.orEmpty()
+            ?: ca.rfBand.orEmpty()
+        val badgeUp = tel.techBadge.uppercase(java.util.Locale.US)
+        val isEndc = ca.isEndc || "NSA" in badgeUp
+        val isNrTech = "5G" in tech.uppercase(java.util.Locale.US) || "NR" in tech.uppercase(java.util.Locale.US) || "5G" in badgeUp
+        val nrMode = if (isNrTech) (if (isEndc) "NSA" else "SA") else ""
+
+        val carriers = ArrayList<ActiveCarrierObs>(ca.carriers.size + 1)
+        for (c in ca.carriers) {
+            if (c.band.isBlank()) continue
+            carriers.add(
+                ActiveCarrierObs(
+                    tech = c.tech.ifBlank { tech },
+                    band = c.band,
+                    freqMhz = c.freqMhz,
+                    bwMhz = c.dlBwMhz,
+                ),
+            )
+        }
+        if (!ca.anchorBand.isNullOrBlank()) {
+            carriers.add(ActiveCarrierObs(tech = "LTE", band = ca.anchorBand, bwMhz = ca.anchorBwMhz))
+        }
+
         val bf = _state.value.anatelLiveTa
-        val beamMassive = bf != null &&
-            bf.nrAvailable &&
-            (bf.csiCount10s > 0 || bf.precoder != null) &&
-            (bf.panel?.ports ?: 0) >= 16
+        val hasCsi = bf != null && bf.nrAvailable && (bf.csiCount10s > 0 || bf.precoder != null)
+        val beamPorts = if (hasCsi) bf.panel?.ports?.takeIf { it > 0 } else null
+        val beamMassive = (beamPorts ?: 0) >= 16
+        val plDb = (bf?.pathLossDb ?: srv?.pathLossDb ?: ca.pathLossDb)?.toDouble()
+
+        val rsrpDbm = srv?.rsrp
+        val primaryFreqMhz = srv?.freqMhz
+        var strongSameFreqNeighborDeltaDb: Double? = null
+        if (rsrpDbm != null) {
+            val srvArfcn = srv.arfcn
+            for (cell in tel.cells) {
+                if (cell.isServing) continue
+                val nRsrp = cell.rsrp ?: continue
+                val sameArfcn = srvArfcn != null && cell.arfcn != null && cell.arfcn == srvArfcn
+                val sameFreq = primaryFreqMhz != null && cell.freqMhz != null && kotlin.math.abs(cell.freqMhz - primaryFreqMhz) <= 2.0
+                if (!sameArfcn && !sameFreq) continue
+                val delta = rsrpDbm - nRsrp
+                if (delta in -15.0..12.0 && (strongSameFreqNeighborDeltaDb == null || delta < strongSameFreqNeighborDeltaDb)) {
+                    strongSameFreqNeighborDeltaDb = delta
+                }
+            }
+        }
+
+        val obs = ServingRfObservation(
+            operator = op,
+            tech = tech,
+            nrMode = nrMode,
+            primaryBand = band,
+            primaryFreqMhz = primaryFreqMhz,
+            primaryBwMhz = srv?.dlBwMhz,
+            carriers = carriers,
+            taDistanceM = taDistanceM,
+            taTech = bf?.taTech ?: srv?.taTech ?: tech,
+            taScsKhz = bf?.taScsKhz ?: srv?.taScsKhz ?: srv?.scsKhz ?: ca.scsKhz,
+            pathLossDb = plDb,
+            rsrpDbm = rsrpDbm,
+            beamPorts = beamPorts,
+            beamMassiveMimo = beamMassive,
+            servingRi = srv?.ri ?: ca.ri,
+            strongSameFreqNeighborDeltaDb = strongSameFreqNeighborDeltaDb,
+        )
         val towers = localAnatelStore.estimateServingTowers(
             userLat = lat,
             userLon = lon,
@@ -3073,6 +3182,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             radiusKm = 15.0,
             taDistanceM = taDistanceM,
             beamMassiveMimo = beamMassive,
+            obsOverride = obs,
         )
         _state.update { it.copy(anatelEstimatedTowers = towers) }
         return towers
@@ -3099,7 +3209,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     }.onSuccess { snap ->
                         val hasTa = snap.timingAdvance != null || snap.taDistanceM != null
                         val hasBeam = snap.nrAvailable && (snap.csiCount10s > 0 || snap.precoder != null) && (snap.panel?.ports ?: 0) > 0
-                        if (hasTa || hasBeam || snap.taMacEvents > 0) {
+                        if (hasTa || hasBeam || snap.pathLossDb != null || snap.taMacEvents > 0) {
                             _state.update { cur ->
                                 val prev = cur.anatelLiveTa
                                 val merged = if (prev == null) {
@@ -3112,6 +3222,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                                         taTech = snap.taTech ?: prev.taTech,
                                         taScsKhz = snap.taScsKhz ?: prev.taScsKhz,
                                         taUpdatedAt = snap.taUpdatedAt ?: prev.taUpdatedAt,
+                                        pathLossDb = snap.pathLossDb ?: prev.pathLossDb,
                                         panel = if (hasBeam) snap.panel else prev.panel,
                                         csiCount10s = if (hasBeam) snap.csiCount10s else prev.csiCount10s,
                                         precoder = if (hasBeam) snap.precoder else prev.precoder,

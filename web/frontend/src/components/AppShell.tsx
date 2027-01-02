@@ -55,11 +55,13 @@ import RestartAltRoundedIcon from '@mui/icons-material/RestartAltRounded';
 import TranslateRoundedIcon from '@mui/icons-material/TranslateRounded';
 import SearchRoundedIcon from '@mui/icons-material/SearchRounded';
 import SystemUpdateAltRoundedIcon from '@mui/icons-material/SystemUpdateAltRounded';
+import MonitorHeartRoundedIcon from '@mui/icons-material/MonitorHeartRounded';
 import { useTranslation } from 'react-i18next';
 import { setAppLanguage } from '../i18n';
 import { apiFetch } from '../api/client';
 import { useApp } from '../context/AppContext';
 import { HelpLabel, HelpTip } from './HelpTip';
+import { QuickDiagDialog } from './QuickDiagDialog';
 import type { NavTab } from '../types/api';
 
 interface NavDef {
@@ -103,6 +105,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [sessionDialogOpen, setSessionDialogOpen] = useState(false);
   const [sessionName, setSessionName] = useState('');
+  const [diagOpen, setDiagOpen] = useState(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const {
@@ -196,6 +199,11 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
             notify((e as Error).message, 'error');
           }
         },
+      },
+      {
+        label: t('topbar.diagTitle'),
+        category: 'Action',
+        run: () => setDiagOpen(true),
       },
       {
         label: t('nav.settings'),
@@ -701,6 +709,31 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                 onClick={wsStatus !== 'live' ? () => void refreshNow() : undefined}
               />
 
+              {isMobile ? (
+                <Tooltip title={t('topbar.diagTooltip')}>
+                  <IconButton
+                    size="small"
+                    color="primary"
+                    onClick={() => setDiagOpen(true)}
+                    aria-label={t('topbar.diagTitle')}
+                  >
+                    <MonitorHeartRoundedIcon fontSize="small" />
+                  </IconButton>
+                </Tooltip>
+              ) : (
+                <Tooltip title={t('topbar.diagTooltip')}>
+                  <Button
+                    size="small"
+                    variant="outlined"
+                    color="primary"
+                    startIcon={<MonitorHeartRoundedIcon fontSize="small" />}
+                    onClick={() => setDiagOpen(true)}
+                  >
+                    {t('topbar.diagBtn')}
+                  </Button>
+                </Tooltip>
+              )}
+
               {!isMobile && (
                 <>
                   <HelpTip tip={t('tips.lockStatus')}>
@@ -907,6 +940,9 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
           </Paper>
         )}
       </Box>
+
+      {/* Quick Connectivity Diagnostics Dialog */}
+      <QuickDiagDialog open={diagOpen} onClose={() => setDiagOpen(false)} />
 
       {/* Start Recording Session Dialog */}
       <Dialog open={sessionDialogOpen} onClose={() => setSessionDialogOpen(false)} maxWidth="xs" fullWidth>

@@ -434,9 +434,16 @@ export interface EstimatedTower {
   lon?: number;
   distance_km: number;
   bearing_from_user: number;
+  best_sector_az?: number | null;
+  az_diff_deg?: number | null;
+  ta_err_m?: number | null;
+  matched_band?: boolean;
   has_massive_mimo?: boolean;
   bands_text?: string;
   score?: number;
+  probability_pct?: number;
+  confidence?: 'high' | 'medium' | 'tie';
+  reasons?: string[];
   is_sei?: boolean;
   sei_upgrade?: boolean;
   sei_upgraded_bands?: string[];
@@ -962,4 +969,54 @@ export interface NetloadState {
   error_msg: string;
   history: number[];
   already_running?: boolean;
+}
+
+export type SleepLevelId = 'eco' | 's3_fast' | 's3_max';
+
+export interface SleepRecord {
+  level: SleepLevelId | string;
+  level_label: string;
+  started_at: number;
+  woke_at: number;
+  duration_sec: number;
+  wake_reason: string;
+  wifi_sec: number;
+  pdn_sec: number;
+  pdn_ok: boolean;
+  error?: string;
+}
+
+export interface SleepStatus {
+  s3_supported: boolean;
+  rtc_supported: boolean;
+  wps_wake_ready: boolean;
+  wps_error?: string;
+  sleeping: boolean;
+  transitioning: boolean;
+  level?: SleepLevelId | string;
+  level_label?: string;
+  started_at?: number;
+  timer_sec?: number;
+  remaining_sec?: number;
+  max_timer_days?: number;
+  last_sleep?: SleepRecord | null;
+}
+
+export interface QuickDiagCheck {
+  id: string;
+  name: string;
+  status: 'ok' | 'warn' | 'fail' | string;
+  ms: number | null;
+  detail: string;
+  detail_en?: string;
+}
+
+export interface QuickDiagResult {
+  ok: boolean;
+  tone: 'success' | 'warning' | 'error' | string;
+  verdict: string;
+  verdict_en?: string;
+  total_ms: number;
+  checked_at: number;
+  checks: QuickDiagCheck[];
 }

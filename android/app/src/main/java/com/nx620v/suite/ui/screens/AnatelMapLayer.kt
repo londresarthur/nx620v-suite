@@ -11,6 +11,7 @@ import androidx.core.content.ContextCompat
 import com.nx620v.suite.R
 import com.nx620v.suite.data.AnatelCluster
 import com.nx620v.suite.data.AnatelSite
+import com.nx620v.suite.data.EstimatedTower
 import org.maplibre.android.geometry.LatLng
 import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.Style
@@ -108,21 +109,51 @@ class AnatelMapLayer {
             ),
         )
 
-        // 2. Estimated serving tower link
+        // 2. Estimated serving tower link(s): #1 amber primary + soft cyan secondaries on tie/medium
         style.addSource(GeoJsonSource(SRC_EST_LINK, estLinkJson))
         style.addLayer(
             LineLayer(LYR_EST_LINK_CASING, SRC_EST_LINK).withProperties(
                 PropertyFactory.lineColor(strokeHex),
-                PropertyFactory.lineWidth(4.0f),
-                PropertyFactory.lineOpacity(0.75f),
+                PropertyFactory.lineWidth(
+                    Expression.switchCase(
+                        Expression.eq(Expression.get("rank"), Expression.literal(1)),
+                        Expression.literal(4.2f),
+                        Expression.literal(2.8f),
+                    ),
+                ),
+                PropertyFactory.lineOpacity(
+                    Expression.switchCase(
+                        Expression.eq(Expression.get("rank"), Expression.literal(1)),
+                        Expression.literal(0.75f),
+                        Expression.literal(0.38f),
+                    ),
+                ),
             ),
         )
         style.addLayer(
             LineLayer(LYR_EST_LINK, SRC_EST_LINK).withProperties(
-                PropertyFactory.lineColor(SEI_ACCENT_HEX),
-                PropertyFactory.lineWidth(2.2f),
+                PropertyFactory.lineColor(
+                    Expression.switchCase(
+                        Expression.eq(Expression.get("rank"), Expression.literal(1)),
+                        Expression.literal(SEI_ACCENT_HEX),
+                        Expression.literal(TA_RING_HEX),
+                    ),
+                ),
+                PropertyFactory.lineWidth(
+                    Expression.switchCase(
+                        Expression.eq(Expression.get("rank"), Expression.literal(1)),
+                        Expression.literal(2.4f),
+                        Expression.literal(1.6f),
+                    ),
+                ),
                 PropertyFactory.lineDasharray(arrayOf(3f, 2f)),
-                PropertyFactory.lineOpacity(0.95f),
+                PropertyFactory.lineOpacity(
+                    Expression.switchCase(
+                        Expression.eq(Expression.get("rank"), Expression.literal(1)),
+                        Expression.literal(0.95f),
+                        Expression.literal(0.55f),
+                    ),
+                ),
             ),
         )
 
@@ -280,9 +311,28 @@ class AnatelMapLayer {
         return sb.toString()
     }
 
-    fun setEstimatedLink(style: Style?, fromLat: Double?, fromLon: Double?, toLat: Double?, toLon: Double?) {
-        estLinkJson = if (fromLat != null && fromLon != null && toLat != null && toLon != null) {
-            """{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"LineString","coordinates":[[$fromLon,$fromLat],[$toLon,$toLat]]},"properties":{}}]}"""
+    fun setEstimatedLinks(style: Style?, fromLat: Double?, fromLon: Double?, towers: List<EstimatedTower>) {
+        if (fromLat == null || fromLon == null || towers.isEmpty()) {
+            estLinkJson = EMPTY
+            (style?.getSource(SRC_EST_LINK) as? GeoJsonSource)?.setGeoJson(estLinkJson)
+            return
+        }
+        val top = towers.first()
+        val maxLinks = when (top.confidence) {
+            "high" -> 1
+            "medium" -> 2
+            else -> 3
+        }
+        val features = ArrayList<String>(maxLinks)
+        for (i in minOf(maxLinks, towers.size) - 1 downTo 0) {
+            val tw = towers[i]
+            if (i > 0 && tw.probabilityPct < 15) continue
+            features.add(
+                """{"type":"Feature","geometry":{"type":"LineString","coordinates":[[$fromLon,$fromLat],[${tw.lon},${tw.lat}]]},"properties":{"rank":${i + 1}}}""",
+            )
+        }
+        estLinkJson = if (features.isNotEmpty()) {
+            """{"type":"FeatureCollection","features":[${features.joinToString(",")}]}"""
         } else {
             EMPTY
         }

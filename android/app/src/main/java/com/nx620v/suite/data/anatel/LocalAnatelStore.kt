@@ -34,12 +34,42 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.floor
+import kotlin.math.log10
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.round
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
+
+data class ActiveCarrierObs(
+    val tech: String,
+    val band: String,
+    val freqMhz: Double? = null,
+    val bwMhz: Double? = null,
+)
+
+data class ServingRfObservation(
+    val operator: String = "",
+    val tech: String = "",
+    val nrMode: String = "", // "SA", "NSA", or ""
+    val primaryBand: String = "",
+    val primaryFreqMhz: Double? = null,
+    val primaryBwMhz: Double? = null,
+    val carriers: List<ActiveCarrierObs> = emptyList(),
+    val taDistanceM: Double? = null,
+    val taTech: String = "",
+    val taScsKhz: Int? = null,
+    val pathLossDb: Double? = null,
+    val rsrpDbm: Double? = null,
+    val beamPorts: Int? = null,
+    val beamMassiveMimo: Boolean = false,
+    val servingRi: Int? = null,
+    val strongSameFreqNeighborDeltaDb: Double? = null,
+)
 
 /**
  * 100% client-side Anatel Licenciamento + SEI cache for Android (zero NX620v CPU or flash usage).
@@ -165,110 +195,28 @@ class LocalAnatelStore(private val context: Context) :
         radiusKm: Double = 15.0,
         taDistanceM: Double? = null,
         beamMassiveMimo: Boolean = false,
+        obsOverride: ServingRfObservation? = null,
     ): List<EstimatedTower> = withContext(Dispatchers.IO) {
         val cache = pinCache
         if (cache.count == 0) return@withContext emptyList()
 
-        val techNorm = normalizeTechCode(tech)
-        var ids = cache.findCandidateIds(userLat, userLon, radiusKm, operator, techNorm, 150)
-        if (ids.isEmpty()) ids = cache.findCandidateIds(userLat, userLon, 40.0, operator, "", 150)
+        val op = obsOverride?.operator ?: operator
+        val techStr = obsOverride?.tech?.ifBlank { tech } ?: tech
+        val techNorm = normalizeTechCode(techStr)
+        var ids = cache.findCandidateIds(userLat, userLon, radiusKm, op, techNorm, 150)
+        if (ids.isEmpty()) ids = cache.findCandidateIds(userLat, userLon, 40.0, op, "", 150)
         if (ids.isEmpty()) ids = cache.findCandidateIds(userLat, userLon, 40.0, "", "", 120)
         if (ids.isEmpty()) return@withContext emptyList()
 
         val sites = getSitesByIds(ids)
-        val bandNums = BAND_NUM_RE.findAll(band).map { it.value }.toSet()
-
-        val scored = sites.map { s ->
-            val distKm = haversineKm(userLat, userLon, s.lat, s.lon)
-            val distM = distKm * 1000.0
-            val brg = bearingDeg(userLat, userLon, s.lat, s.lon)
-            val towerToUser = bearingDeg(s.lat, s.lon, userLat, userLon)
-
-            var score = max(0.0, 60.0 - distKm * 4.0)
-            var matchedTech = false
-            var matchedBand = false
-            var matchedBandMassive = false
-            var bestAzDiff = 180.0
-            var bestBeamwidth = 65.0
-            var bestSectorAz: Double? = null
-
-            for (tc in s.techs) {
-                val okTech = techNorm.isEmpty() || tc.tech == techNorm
-                if (techNorm.isNotEmpty() && tc.tech == techNorm) matchedTech = true
-                if (okTech && bandNums.isNotEmpty()) {
-                    for (b in tc.bands) {
-                        var bandHit = false
-                        for (m in BAND_NUM_RE.findAll(b.band)) {
-                            if (m.value in bandNums) {
-                                matchedBand = true
-                                bandHit = true
-                            }
-                        }
-                        if (bandHit && b.rruInfo?.massive == true) matchedBandMassive = true
-                    }
-                }
-                if (okTech) {
-                    for (sec in tc.sectors) {
-                        val diff = angularDiffDeg(sec.azimuthDeg.toDouble(), towerToUser)
-                        if (diff < bestAzDiff) {
-                            bestAzDiff = diff
-                            bestSectorAz = sec.azimuthDeg.toDouble()
-                            bestBeamwidth = sec.beamwidthDeg?.takeIf { it > 0.0 } ?: 65.0
-                        }
-                    }
-                }
-            }
-            if (matchedTech) score += 20.0
-            if (matchedBand) score += 35.0
-
-            // Sector azimuth bonus (pointing toward user)
-            if (bestAzDiff < 180.0) {
-                val halfBw = bestBeamwidth / 2.0
-                if (bestAzDiff <= halfBw) {
-                    score += 25.0 * (1.0 - bestAzDiff / max(1.0, halfBw * 1.5))
-                } else if (bestAzDiff <= 90.0) {
-                    score += 8.0
-                }
-            }
-
-            // Timing Advance annulus scoring (primary metric whenever TA is available)
-            if (taDistanceM != null && taDistanceM >= 0.0) {
-                val errM = abs(distM - taDistanceM)
-                when {
-                    errM <= 120.0 -> score += 60.0
-                    errM <= 350.0 -> score += 30.0
-                    errM > 1500.0 -> score -= 25.0
-                }
-            }
-
-            // Beamforming CSI-RS Massive MIMO signature (>= 16 ports observed in 5G)
-            if (beamMassiveMimo) {
-                if (s.hasMassiveMimo) score += 20.0
-                if (matchedBandMassive) score += 5.0
-            }
-
-            score to EstimatedTower(
-                stationId = s.stationId,
-                entity = s.entity,
-                city = s.city,
-                uf = s.uf,
-                address = s.address,
-                lat = s.lat,
-                lon = s.lon,
-                distanceKm = round(distKm * 100.0) / 100.0,
-                bearingFromUser = round(brg * 10.0) / 10.0,
-                bestSectorAz = bestSectorAz,
-                bandsText = s.bandsText,
-                hasMassiveMimo = s.hasMassiveMimo,
-                matchedBand = matchedBand,
-                score = round(score * 10.0) / 10.0,
-                isSei = s.isSei,
-                seiUpgrade = s.seiUpgrade,
-                seiProtocol = s.seiProtocol,
-                seiDate = s.seiDate,
-            )
-        }
-        scored.sortedByDescending { it.first }.take(15).map { it.second }
+        val obs = obsOverride ?: ServingRfObservation(
+            operator = op,
+            tech = techStr,
+            primaryBand = band,
+            taDistanceM = taDistanceM,
+            beamMassiveMimo = beamMassiveMimo,
+        )
+        scoreServingTowerCandidates(sites, userLat, userLon, obs)
     }
 
     suspend fun searchSites(
@@ -1040,6 +988,404 @@ class LocalAnatelStore(private val context: Context) :
             var d = abs(a - b) % 360.0
             if (d > 180.0) d = 360.0 - d
             return d
+        }
+
+        private fun extractBandNums(raw: String): List<String> =
+            BAND_NUM_RE.findAll(raw).map { it.value }.toList()
+
+        private fun approxBandFreqMhz(bandNum: String): Double? = when (bandNum) {
+            "28" -> 760.0
+            "5" -> 875.0
+            "8" -> 945.0
+            "3" -> 1840.0
+            "1" -> 2140.0
+            "40" -> 2350.0
+            "7", "38" -> 2650.0
+            "78", "77" -> 3500.0
+            "258" -> 26000.0
+            else -> null
+        }
+
+        private fun siteHasBandInSeiUpgrade(site: AnatelSite, techCode: String, bandNums: List<String>): Boolean {
+            if (!site.seiUpgrade || site.seiUpgradedBands.isEmpty() || bandNums.isEmpty()) return false
+            val tcUp = techCode.uppercase(Locale.US)
+            for (raw in site.seiUpgradedBands) {
+                val u = raw.uppercase(Locale.US)
+                val parts = u.split(':')
+                if (parts.size == 2 && tcUp.isNotEmpty() && parts[0] != tcUp) continue
+                val nums = extractBandNums(if (parts.size == 2) parts[1] else u)
+                if (nums.any { it in bandNums }) return true
+            }
+            return false
+        }
+
+        private fun taStepMeters(taTech: String, scsKhz: Int?, fallbackTech: String): Double {
+            val t = normalizeTechCode(taTech.ifBlank { fallbackTech })
+            if (t == "NR") {
+                val scs = scsKhz?.takeIf { it > 0 } ?: 30
+                return when {
+                    scs <= 15 -> 78.12
+                    scs <= 30 -> 39.06
+                    else -> 19.53
+                }
+            }
+            if (t == "GSM") return 553.85
+            return 78.12
+        }
+
+        private fun horizontalAtten3gppDb(azDiffDeg: Double, beamwidthDeg: Double): Double {
+            val hpbw = beamwidthDeg.coerceIn(30.0, 120.0)
+            return min(12.0 * (azDiffDeg / hpbw).pow(2), 25.0)
+        }
+
+        /**
+         * Bayesian log-likelihood serving-tower estimator (1:1 parity with Web scoreServingTowerCandidates).
+         */
+        fun scoreServingTowerCandidates(
+            sites: List<AnatelSite>,
+            userLat: Double,
+            userLon: Double,
+            obs: ServingRfObservation,
+        ): List<EstimatedTower> {
+            if (sites.isEmpty()) return emptyList()
+
+            val techNorm = normalizeTechCode(obs.tech)
+            val opKey = if (obs.operator.isNotBlank()) normalizeOperatorKey(obs.operator) else ""
+            val primaryNums = extractBandNums(obs.primaryBand)
+            val primarySet = primaryNums.toSet()
+            val taM = obs.taDistanceM?.takeIf { it.isFinite() && it >= 0.0 }
+            val plDb = obs.pathLossDb?.takeIf { it.isFinite() && it in 45.0..175.0 }
+            val freqMhz = obs.primaryFreqMhz?.takeIf { it > 200.0 }
+                ?: primaryNums.firstOrNull()?.let { approxBandFreqMhz(it) }
+            val primaryBwMhz = obs.primaryBwMhz?.takeIf { it > 0.0 }
+            val stepM = taStepMeters(obs.taTech, obs.taScsKhz, techNorm)
+            val beamPorts = obs.beamPorts?.takeIf { it > 0 }
+            val beamMassive = obs.beamMassiveMimo || (beamPorts != null && beamPorts >= 16)
+            val nearLosFromTa = if (taM != null && taM >= 30.0 && plDb != null && freqMhz != null) {
+                (plDb - (32.44 + 20.0 * log10(taM / 1000.0) + 20.0 * log10(freqMhz))) < 12.0
+            } else {
+                false
+            }
+
+            data class SecBand(val tech: String, val bandNum: String)
+            val secondaryBands = ArrayList<SecBand>()
+            val seenSec = HashSet<String>()
+            for (c in obs.carriers) {
+                val cTech = normalizeTechCode(c.tech.ifBlank { techNorm })
+                for (num in extractBandNums(c.band)) {
+                    if (cTech == techNorm && num in primarySet) continue
+                    val key = "$cTech:$num"
+                    if (seenSec.add(key)) secondaryBands.add(SecBand(cTech, num))
+                }
+            }
+
+            data class EvalRow(
+                val ll: Double,
+                val site: AnatelSite,
+                val distKm: Double,
+                val brg: Double,
+                val bestSectorAz: Double?,
+                val azDiffDeg: Double?,
+                val taErrM: Int?,
+                val matchedBand: Boolean,
+                val reasons: List<String>,
+            )
+
+            val evaluated = sites.map { s ->
+                val distKm = haversineKm(userLat, userLon, s.lat, s.lon)
+                val distM = distKm * 1000.0
+                val brg = bearingDeg(userLat, userLon, s.lat, s.lon)
+                val towerToUser = bearingDeg(s.lat, s.lon, userLat, userLon)
+
+                var ll = 0.0
+                val reasons = ArrayList<String>(6)
+
+                // 1. Distance prior
+                ll += if (taM != null) -0.18 * distKm else max(-8.0, -0.55 * distKm)
+
+                // 2. Operator match (soft bonus for RAN sharing safety)
+                if (opKey.isNotEmpty() && normalizeOperatorKey(s.entity) == opKey) {
+                    ll += 1.8
+                }
+
+                var matchedTech = false
+                var matchedPrimaryBand = false
+                var matchedPrimaryViaSei = false
+                var matchedPrimaryMassive = false
+                var matchedPrimary32Plus = false
+                var matchedFreq = false
+                var matchedBw = false
+                var nrBwDiverged = false
+                var sawSaSupport = false
+                var sawOnlyNsa = false
+
+                var bestBandAzDiff = 180.0
+                var bestBandBw = 65.0
+                var bestBandAz: Double? = null
+                var secondBandAzDiff = 180.0
+
+                var bestAnyAzDiff = 180.0
+                var bestAnyBw = 65.0
+                var bestAnyAz: Double? = null
+                var secondAnyAzDiff = 180.0
+
+                var maxTechHeightM = 0.0
+                var sawHeight = false
+
+                for (tc in s.techs) {
+                    val okTech = techNorm.isEmpty() || tc.tech == techNorm
+                    if (techNorm.isNotEmpty() && tc.tech == techNorm) matchedTech = true
+
+                    if (okTech) {
+                        for (b in tc.bands) {
+                            val bNums = extractBandNums(b.band)
+                            val isPrimaryHit = primarySet.isNotEmpty() && bNums.any { it in primarySet }
+                            if (isPrimaryHit) {
+                                matchedPrimaryBand = true
+                                if (b.rruInfo?.massive == true) matchedPrimaryMassive = true
+                                val mimoStr = b.rruInfo?.mimo.orEmpty().lowercase(Locale.US)
+                                if ("32x32" in mimoStr || "64x64" in mimoStr) matchedPrimary32Plus = true
+
+                                val modes = (listOfNotNull(b.nrMode) + b.carriers.mapNotNull { it.nrMode })
+                                    .map { it.uppercase(Locale.US) }
+                                if (modes.any { "SA" in it && it != "NSA" }) {
+                                    sawSaSupport = true
+                                } else if (modes.isNotEmpty() && modes.all { it == "NSA" }) {
+                                    sawOnlyNsa = true
+                                }
+
+                                for (c in b.carriers) {
+                                    if (freqMhz != null) {
+                                        val inRange = c.lowMhz > 0.0 && c.highMhz > 0.0 && freqMhz >= c.lowMhz - 5.0 && freqMhz <= c.highMhz + 5.0
+                                        val nearCenter = c.centerMhz > 0.0 && abs(c.centerMhz - freqMhz) <= 12.0
+                                        if (inRange || nearCenter) matchedFreq = true
+                                    }
+                                    if (primaryBwMhz != null && c.bwMhz > 0.0 && abs(c.bwMhz - primaryBwMhz) <= 2.5) {
+                                        matchedBw = true
+                                    }
+                                }
+                                if (techNorm == "NR" && primaryBwMhz != null && b.carriers.any { it.bwMhz > 0.0 } && !matchedBw) {
+                                    nrBwDiverged = true
+                                }
+                            }
+                        }
+
+                        for (sec in tc.sectors) {
+                            val h = sec.heightM
+                            if (h != null && h > 0.0) {
+                                sawHeight = true
+                                if (h > maxTechHeightM) maxTechHeightM = h
+                            }
+                            val diff = angularDiffDeg(sec.azimuthDeg.toDouble(), towerToUser)
+                            val bw = sec.beamwidthDeg?.takeIf { it > 0.0 } ?: 65.0
+
+                            if (diff < bestAnyAzDiff) {
+                                secondAnyAzDiff = bestAnyAzDiff
+                                bestAnyAzDiff = diff
+                                bestAnyBw = bw
+                                bestAnyAz = sec.azimuthDeg.toDouble()
+                            } else if (diff < secondAnyAzDiff) {
+                                secondAnyAzDiff = diff
+                            }
+
+                            val secBandNums = sec.bands.flatMap { extractBandNums(it) }
+                            val secMatchesPrimary = primarySet.isNotEmpty() && secBandNums.any { it in primarySet }
+                            if (secMatchesPrimary) {
+                                if (diff < bestBandAzDiff) {
+                                    secondBandAzDiff = bestBandAzDiff
+                                    bestBandAzDiff = diff
+                                    bestBandBw = bw
+                                    bestBandAz = sec.azimuthDeg.toDouble()
+                                } else if (diff < secondBandAzDiff) {
+                                    secondBandAzDiff = diff
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!matchedPrimaryBand && primaryNums.isNotEmpty() && siteHasBandInSeiUpgrade(s, techNorm, primaryNums)) {
+                    matchedPrimaryViaSei = true
+                }
+
+                val useBandSec = bestBandAz != null
+                val bestAzDiff = if (useBandSec) bestBandAzDiff else bestAnyAzDiff
+                val bestBeamwidth = if (useBandSec) bestBandBw else bestAnyBw
+                val bestSectorAz = if (useBandSec) bestBandAz else bestAnyAz
+                val secondAzDiff = if (useBandSec) secondBandAzDiff else secondAnyAzDiff
+
+                // 3. Technology & primary band RF fingerprint
+                if (techNorm.isNotEmpty()) ll += if (matchedTech) 1.6 else -1.2
+                if (primarySet.isNotEmpty()) {
+                    when {
+                        matchedPrimaryBand -> {
+                            ll += 2.6
+                            reasons.add(obs.primaryBand)
+                        }
+                        matchedPrimaryViaSei -> {
+                            ll += 1.8
+                            reasons.add("${obs.primaryBand} SEI+")
+                        }
+                        else -> ll -= 1.4
+                    }
+                }
+                if (matchedFreq) ll += 0.35
+                if (matchedBw) {
+                    // Confirmation bonus only; 4G LTE NEVER penalized on mismatch (Anatel 10MHz vs live 20MHz)
+                    ll += if (techNorm == "NR") 0.40 else 0.25
+                } else if (nrBwDiverged) {
+                    ll -= 0.15
+                }
+                if (obs.nrMode.equals("SA", ignoreCase = true) && techNorm == "NR" && matchedPrimaryBand) {
+                    if (sawSaSupport) ll += 0.35 else if (sawOnlyNsa) ll -= 0.65
+                }
+
+                // Secondary CA / EN-DC bands
+                if (secondaryBands.isNotEmpty()) {
+                    var caHits = 0
+                    var caDelta = 0.0
+                    for (sb in secondaryBands) {
+                        var hit = s.techs.any { tc ->
+                            (sb.tech.isEmpty() || tc.tech == sb.tech) &&
+                                tc.bands.any { sb.bandNum in extractBandNums(it.band) }
+                        }
+                        if (!hit && siteHasBandInSeiUpgrade(s, sb.tech, listOf(sb.bandNum))) hit = true
+                        if (hit) {
+                            caHits++
+                            caDelta += 0.85
+                        } else {
+                            caDelta -= 0.30
+                        }
+                    }
+                    ll += caDelta.coerceIn(-1.2, 2.2)
+                    if (caHits > 0) reasons.add("CA $caHits/${secondaryBands.size}")
+                }
+
+                // 4. Band-filtered 3GPP TR 38.901 horizontal antenna pattern
+                var ahDb = 0.0
+                if (bestAzDiff < 180.0) {
+                    ahDb = horizontalAtten3gppDb(bestAzDiff, bestBeamwidth)
+                    ll += 2.4 - 0.14 * ahDb
+                    val nbrDelta = obs.strongSameFreqNeighborDeltaDb
+                    if (nbrDelta != null && nbrDelta <= 6.0 && secondAzDiff <= 75.0) {
+                        ll += 0.35
+                    }
+                    reasons.add("Az ${bestAzDiff.roundToInt()}°")
+                }
+
+                // 5. Continuous asymmetric Timing Advance likelihood
+                var taErrM: Int? = null
+                if (taM != null) {
+                    val deltaM = distM - taM
+                    taErrM = deltaM.roundToInt()
+                    val sigPos = max(95.0, 1.8 * stepM)
+                    val sigNeg = if (nearLosFromTa) max(130.0, 2.2 * stepM) else max(170.0, 2.8 * stepM)
+                    val z = abs(deltaM) / if (deltaM >= 0.0) sigPos else sigNeg
+                    val huber = if (z <= 1.5) z * z else (3.0 * z - 2.25)
+                    ll += (4.2 - 1.6 * huber).coerceIn(-6.5, 4.2)
+                    val sign = if (deltaM >= 0.0) "+" else ""
+                    reasons.add("TA ${sign}${deltaM.roundToInt()}m")
+                }
+
+                // 6. Physical Path Loss consistency (L1 path_loss_db vs FSPL & 3GPP UMa NLOS)
+                if (plDb != null && freqMhz != null) {
+                    val dEff = max(30.0, distM)
+                    val fspl = 32.44 + 20.0 * log10(dEff / 1000.0) + 20.0 * log10(freqMhz)
+                    val umaNlos = 13.54 + 39.08 * log10(dEff) + 20.0 * log10(freqMhz / 1000.0)
+                    val plMin = fspl + 0.5 * ahDb - 6.0
+                    val plMax = umaNlos + ahDb + 14.0
+                    when {
+                        plDb < plMin -> {
+                            ll -= min(4.5, 0.25 * (plMin - plDb))
+                            reasons.add("PL fora")
+                        }
+                        plDb > plMax -> {
+                            ll -= min(2.0, 0.08 * (plDb - plMax))
+                        }
+                        taM == null -> {
+                            val plMid = 0.35 * fspl + 0.65 * umaNlos + 0.7 * ahDb
+                            ll += max(0.2, 2.2 - 0.08 * abs(plDb - plMid))
+                            reasons.add("PL OK")
+                        }
+                        else -> {
+                            ll += 0.6
+                            reasons.add("PL OK")
+                        }
+                    }
+                }
+
+                // 7. Granular Beamforming CSI-RS Massive MIMO signature
+                if (beamMassive) {
+                    if (s.hasMassiveMimo) {
+                        ll += 1.5
+                        if (matchedPrimaryMassive) ll += 0.5
+                        if (beamPorts != null && beamPorts >= 32 && matchedPrimary32Plus) ll += 0.3
+                        reasons.add(if (beamPorts != null && beamPorts >= 32) "mMIMO 32P" else "mMIMO")
+                    } else {
+                        ll -= 0.9
+                    }
+                }
+
+                // 8. Small-cell / indoor height sanity check
+                if (sawHeight && maxTechHeightM <= 8.0 && distM > 400.0) {
+                    ll -= 0.9
+                }
+
+                EvalRow(
+                    ll = ll,
+                    site = s,
+                    distKm = distKm,
+                    brg = brg,
+                    bestSectorAz = bestSectorAz,
+                    azDiffDeg = if (bestAzDiff < 180.0) round(bestAzDiff * 10.0) / 10.0 else null,
+                    taErrM = taErrM,
+                    matchedBand = matchedPrimaryBand || matchedPrimaryViaSei,
+                    reasons = reasons,
+                )
+            }.sortedByDescending { it.ll }
+
+            val maxLl = evaluated.first().ll
+            val weights = evaluated.map { exp(max(-40.0, it.ll - maxLl)) }
+            val totalW = weights.sum().takeIf { it > 0.0 } ?: 1.0
+            val probs = weights.map { 100.0 * it / totalW }
+
+            val p1 = probs.getOrElse(0) { 0.0 }
+            val p2 = probs.getOrElse(1) { 0.0 }
+            val gap = p1 - p2
+            val topConfidence = when {
+                p1 >= 72.0 && gap >= 35.0 -> "high"
+                p1 >= 52.0 && gap >= 20.0 -> "medium"
+                else -> "tie"
+            }
+
+            return evaluated.take(15).mapIndexed { idx, e ->
+                val p = probs[idx]
+                EstimatedTower(
+                    stationId = e.site.stationId,
+                    entity = e.site.entity,
+                    city = e.site.city,
+                    uf = e.site.uf,
+                    address = e.site.address,
+                    lat = e.site.lat,
+                    lon = e.site.lon,
+                    distanceKm = round(e.distKm * 100.0) / 100.0,
+                    bearingFromUser = round(e.brg * 10.0) / 10.0,
+                    bestSectorAz = e.bestSectorAz,
+                    azDiffDeg = e.azDiffDeg,
+                    taErrM = e.taErrM,
+                    bandsText = e.site.bandsText,
+                    hasMassiveMimo = e.site.hasMassiveMimo,
+                    matchedBand = e.matchedBand,
+                    score = round(p * 10.0) / 10.0,
+                    probabilityPct = p.roundToInt(),
+                    confidence = topConfidence,
+                    reasons = e.reasons.take(5),
+                    isSei = e.site.isSei,
+                    seiUpgrade = e.site.seiUpgrade,
+                    seiProtocol = e.site.seiProtocol,
+                    seiDate = e.site.seiDate,
+                )
+            }
         }
     }
 }

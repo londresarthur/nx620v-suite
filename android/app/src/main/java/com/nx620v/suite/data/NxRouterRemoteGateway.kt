@@ -426,6 +426,7 @@ class NxRouterRemoteGateway(
         val priv = runCatching { client.getJson("/api/suites/privacy") }.getOrNull()
         val diag = runCatching { client.getJson("/api/suites/diag-stream") }.getOrNull()
         val ledsResp = runCatching { client.getJson("/api/hw/leds") }.getOrNull()
+        val sleepResp = runCatching { client.getJson("/api/power/sleep") }.getOrNull()
         val merged = buildJsonObject {
             ov.forEach { (k, v) -> put(k, v) }
             if (fan != null) put("fan", fan)
@@ -433,6 +434,7 @@ class NxRouterRemoteGateway(
             if (diag != null) put("diag_stream", diag)
             val ledsArr = ledsResp?.get("leds")
             if (ledsArr != null) put("leds", ledsArr)
+            if (sleepResp != null) put("sleep", sleepResp)
         }
         return NxRouterJsonMapper.parseHardware(merged) to NxRouterJsonMapper.parseLanClients(ov)
     }
@@ -549,6 +551,35 @@ class NxRouterRemoteGateway(
         client.postJson("/api/suites/power", buildJsonObject { put("action", JsonPrimitive(action)) })
         return "Ação de energia '$action' enviada"
     }
+
+    fun startSleep(level: String, timerSec: Int): String {
+        client.postJson(
+            "/api/power/sleep",
+            buildJsonObject {
+                put("level", JsonPrimitive(level))
+                put("timer_sec", JsonPrimitive(timerSec))
+                put("source", JsonPrimitive("android"))
+            },
+            timeoutSec = 15L,
+        )
+        return if (level == "eco") {
+            "Entrando em Eco Conectado (Wi-Fi e LEDs serão desligados)"
+        } else {
+            "Suspensão S3 agendada ($level)"
+        }
+    }
+
+    fun wakeFromSleep(reason: String = "manual"): String {
+        client.postJson(
+            "/api/power/wake",
+            buildJsonObject { put("reason", JsonPrimitive(reason)) },
+            timeoutSec = 25L,
+        )
+        return "Roteador acordado! Wi-Fi e LEDs restaurados."
+    }
+
+    fun runQuickDiag(): QuickDiagResultInfo =
+        NxRouterJsonMapper.parseQuickDiag(client.getJson("/api/net/quick-check", timeoutSec = 15L))
 
     // --- Starlink D2D ---
 

@@ -34,6 +34,7 @@ import { apiFetch, getUiPin, isApiSuccess } from '../api/client';
 import { CatalogAutocomplete } from '../components/CatalogAutocomplete';
 import { ConsoleBox } from '../components/ConsoleBox';
 import { HelpBadge } from '../components/HelpTip';
+import { SleepPowerCard } from '../components/SleepPowerCard';
 import { useApp } from '../context/AppContext';
 import { AC_DIAG_TARGETS, AC_PCAP_BPF, AC_PCAP_IFACE } from '../data/catalogs';
 import type { HwHistoryResponse, HwHistorySample, ThermalZoneDetail } from '../types/api';
@@ -1136,6 +1137,9 @@ export const HardwarePage: React.FC = () => {
           </Card>
         );
       })()}
+
+      {/* Suspensão & Economia (Deep Sleep S3 + Eco Conectado) */}
+      <SleepPowerCard />
 
       {/* CPU Governor, HWNAT, Switch & Power + Diagnostics */}
       <Grid container spacing={2}>

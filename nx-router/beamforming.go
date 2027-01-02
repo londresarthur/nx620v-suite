@@ -341,6 +341,30 @@ func (b *BeamformingService) TxPowersByTech(tech string) (dataTx *float64, ctrlT
 	return dataTx, ctrlTx, pathLoss
 }
 
+// PathLossByTech retorna o ultimo Path Loss (dB) valido da celula na tecnologia informada (ate beamTAWindow).
+func (b *BeamformingService) PathLossByTech(tech string) *int {
+	now := b.now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	switch strings.ToUpper(tech) {
+	case "NR", "5G":
+		if b.lastPathLoss != nil && !b.lastPuschAt.IsZero() && now.Sub(b.lastPuschAt) <= beamTAWindow {
+			v := *b.lastPathLoss
+			return &v
+		}
+	case "LTE", "4G":
+		refAt := b.lastLtePuschAt
+		if b.lastLtePucchAt.After(refAt) {
+			refAt = b.lastLtePucchAt
+		}
+		if b.lastLtePathLoss != nil && !refAt.IsZero() && now.Sub(refAt) <= beamTAWindow {
+			v := *b.lastLtePathLoss
+			return &v
+		}
+	}
+	return nil
+}
+
 func (b *BeamformingService) TxPowers() (pusch *float64, pucch *float64, pathLoss *int) {
 	ratCtx := BeamRatContext{}
 	if b.ratFn != nil {
@@ -623,6 +647,7 @@ func (b *BeamformingService) onICDRecord(code int, body []byte) {
 			b.seenMaxI11H = 0
 			b.seenHalfProof = false
 			b.seenFullI11 = map[int]bool{}
+			b.lastPathLoss = nil
 			b.resetTALocked()
 		} else if cell.Band > 0 {
 			b.cell.Band = cell.Band

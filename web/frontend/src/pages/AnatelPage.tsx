@@ -48,6 +48,7 @@ import {
   getLocalSitesByIds,
   loadLocalAnatelState,
   LocalAnatelMeta,
+  ServingRfObservation,
   syncAnatelLocally,
   SyncProgress,
 } from '../components/anatel/anatelClientStore';
@@ -98,8 +99,112 @@ interface LiveDiagTa {
   ta_source?: string | null;
   ta_tech?: string | null;
   ta_scs_khz?: number | null;
+  path_loss_db?: number | null;
   beam_ports?: number | null;
   beam_massive_mimo?: boolean;
+}
+
+function buildServingRfObservation(
+  telemetry: any,
+  liveDiagTa: LiveDiagTa | null,
+  taDistanceM: number | null,
+): ServingRfObservation {
+  const srv = telemetry?.serving;
+  const ca = telemetry?.ca;
+  const op = String(srv?.operator || '');
+  const tech = String(srv?.rat_name || telemetry?.rat_active_name || telemetry?.tech_badge || '');
+  const badgeUp = String(telemetry?.tech_badge || '').toUpperCase();
+  const isEndc = Boolean(ca?.is_endc) || badgeUp.includes('NSA');
+  const isNrTech = tech.toUpperCase().includes('5G') || tech.toUpperCase().includes('NR') || badgeUp.includes('5G');
+  const nrMode: 'SA' | 'NSA' | '' = isNrTech ? (isEndc ? 'NSA' : 'SA') : '';
+
+  const primaryBand = String(srv?.band || ca?.rf_band || '');
+  const primaryFreqMhz =
+    srv?.freq_mhz != null && Number.isFinite(Number(srv.freq_mhz)) ? Number(srv.freq_mhz) : null;
+  const primaryBwMhz =
+    srv?.dl_bw_mhz != null && Number.isFinite(Number(srv.dl_bw_mhz))
+      ? Number(srv.dl_bw_mhz)
+      : ca?.rf_bw_mhz != null && Number.isFinite(Number(ca.rf_bw_mhz))
+      ? Number(ca.rf_bw_mhz)
+      : null;
+
+  const carriers: NonNullable<ServingRfObservation['carriers']> = [];
+  if (Array.isArray(ca?.carriers)) {
+    for (const c of ca.carriers) {
+      if (!c?.band) continue;
+      carriers.push({
+        tech: String(c.tech || c.rat_name || tech),
+        band: String(c.band),
+        freqMhz: c.freq_mhz != null && Number.isFinite(Number(c.freq_mhz)) ? Number(c.freq_mhz) : null,
+        bwMhz: c.dl_bw_mhz != null && Number.isFinite(Number(c.dl_bw_mhz)) ? Number(c.dl_bw_mhz) : null,
+      });
+    }
+  }
+  if (ca?.anchor_band) {
+    carriers.push({
+      tech: 'LTE',
+      band: String(ca.anchor_band),
+      bwMhz: ca.anchor_bw_mhz != null && Number.isFinite(Number(ca.anchor_bw_mhz)) ? Number(ca.anchor_bw_mhz) : null,
+    });
+  }
+
+  const rawPl =
+    liveDiagTa?.path_loss_db ??
+    srv?.path_loss_db ??
+    ca?.path_loss_db ??
+    telemetry?.extra_rf?.path_loss_db ??
+    null;
+  const pathLossDb = rawPl != null && Number.isFinite(Number(rawPl)) ? Number(rawPl) : null;
+
+  const rsrpDbm = srv?.rsrp != null && Number.isFinite(Number(srv.rsrp)) ? Number(srv.rsrp) : null;
+  const servingRi = srv?.ri != null && Number.isFinite(Number(srv.ri)) ? Number(srv.ri) : null;
+
+  let strongSameFreqNeighborDeltaDb: number | null = null;
+  if (rsrpDbm != null && Array.isArray(telemetry?.cells)) {
+    const srvArfcn = srv?.arfcn != null ? Number(srv.arfcn) : null;
+    for (const cell of telemetry.cells) {
+      if (cell?.is_serving) continue;
+      if (cell?.rsrp == null || !Number.isFinite(Number(cell.rsrp))) continue;
+      const sameArfcn = srvArfcn != null && cell.arfcn != null && Number(cell.arfcn) === srvArfcn;
+      const sameFreq =
+        primaryFreqMhz != null &&
+        cell.freq_mhz != null &&
+        Math.abs(Number(cell.freq_mhz) - primaryFreqMhz) <= 2.0;
+      if (!sameArfcn && !sameFreq) continue;
+      const delta = rsrpDbm - Number(cell.rsrp);
+      if (delta >= -15 && delta <= 12) {
+        if (strongSameFreqNeighborDeltaDb == null || delta < strongSameFreqNeighborDeltaDb) {
+          strongSameFreqNeighborDeltaDb = delta;
+        }
+      }
+    }
+  }
+
+  return {
+    operator: op,
+    tech,
+    nrMode,
+    primaryBand,
+    primaryFreqMhz,
+    primaryBwMhz,
+    carriers,
+    taDistanceM,
+    taTech: String(liveDiagTa?.ta_tech || srv?.ta_tech || tech),
+    taScsKhz:
+      liveDiagTa?.ta_scs_khz != null
+        ? Number(liveDiagTa.ta_scs_khz)
+        : srv?.ta_scs_khz != null
+        ? Number(srv.ta_scs_khz)
+        : srv?.scs_khz != null
+        ? Number(srv.scs_khz)
+        : null,
+    pathLossDb,
+    rsrpDbm,
+    beamPorts: liveDiagTa?.beam_ports ?? null,
+    beamMassiveMimo: Boolean(liveDiagTa?.beam_massive_mimo),
+    servingRi,
+    strongSameFreqNeighborDeltaDb,
+  };
 }
 
 function readBoolPref(key: string, fallback: boolean): boolean {
@@ -350,12 +455,20 @@ export const AnatelPage: React.FC = () => {
       setLocalTowers([]);
       return;
     }
-    const op = telemetry?.serving?.operator || '';
-    const tech = telemetry?.serving?.rat_name || telemetry?.rat_active_name || telemetry?.tech_badge || '';
-    const band = telemetry?.serving?.band || '';
-    const beamMassive = Boolean(liveDiagTa?.beam_massive_mimo);
+    const obs = buildServingRfObservation(telemetry, liveDiagTa, taDistanceM);
     let alive = true;
-    estimateLocalServingTowers(cache, refCoords.lat, refCoords.lon, op, tech, band, 15, taDistanceM, beamMassive).then((res) => {
+    estimateLocalServingTowers(
+      cache,
+      refCoords.lat,
+      refCoords.lon,
+      obs.operator,
+      obs.tech,
+      obs.primaryBand,
+      15,
+      taDistanceM,
+      Boolean(obs.beamMassiveMimo),
+      obs,
+    ).then((res) => {
       if (alive) setLocalTowers(res);
     });
     return () => {
@@ -366,12 +479,19 @@ export const AnatelPage: React.FC = () => {
     localMeta,
     refCoords,
     taDistanceM,
-    liveDiagTa?.beam_massive_mimo,
+    liveDiagTa,
     telemetry?.serving?.operator,
     telemetry?.serving?.rat_name,
     telemetry?.rat_active_name,
     telemetry?.tech_badge,
     telemetry?.serving?.band,
+    telemetry?.serving?.freq_mhz,
+    telemetry?.serving?.dl_bw_mhz,
+    telemetry?.serving?.rsrp,
+    telemetry?.serving?.path_loss_db,
+    telemetry?.ca?.combo,
+    telemetry?.ca?.path_loss_db,
+    telemetry?.ca?.is_endc,
   ]);
 
   // Automatically enable diag stream (if not already running remotely) and poll live TA while on Anatel page.
@@ -431,13 +551,14 @@ export const AnatelPage: React.FC = () => {
         const ports = Number(snap?.panel?.ports || 0);
         const hasCsi = Number(snap?.csi_count_10s || 0) > 0 || snap?.precoder != null;
         const beamMassive = Boolean(snap?.nr_available !== false && hasCsi && ports >= 16);
-        if (snap && (snap.timing_advance != null || snap.ta_distance_m != null || beamMassive)) {
+        if (snap && (snap.timing_advance != null || snap.ta_distance_m != null || snap.path_loss_db != null || beamMassive)) {
           setLiveDiagTa((prev) => ({
             timing_advance: snap.timing_advance ?? prev?.timing_advance ?? null,
             ta_distance_m: snap.ta_distance_m ?? prev?.ta_distance_m ?? null,
             ta_source: snap.ta_source ?? prev?.ta_source ?? null,
             ta_tech: snap.ta_tech ?? prev?.ta_tech ?? null,
             ta_scs_khz: snap.ta_scs_khz ?? prev?.ta_scs_khz ?? null,
+            path_loss_db: snap.path_loss_db ?? prev?.path_loss_db ?? null,
             beam_ports: ports > 0 ? ports : (prev?.beam_ports ?? null),
             beam_massive_mimo: beamMassive || (snap.nr_available !== false && Boolean(prev?.beam_massive_mimo)),
           }));
@@ -544,14 +665,18 @@ export const AnatelPage: React.FC = () => {
       });
     }
 
-    // 3. Estimated serving tower dashed link
+    // 3. Estimated serving tower dashed link (primary #1 amber + soft secondary links on tie/medium confidence)
     if (!map.getSource(SRC_EST_LINK)) map.addSource(SRC_EST_LINK, { type: 'geojson', data: EMPTY_FC });
     if (!map.getLayer('anatel-est-link-casing')) {
       map.addLayer({
         id: 'anatel-est-link-casing',
         type: 'line',
         source: SRC_EST_LINK,
-        paint: { 'line-color': strokeHex, 'line-width': 4, 'line-opacity': 0.75 },
+        paint: {
+          'line-color': strokeHex,
+          'line-width': ['case', ['==', ['get', 'rank'], 1], 4.2, 2.8],
+          'line-opacity': ['case', ['==', ['get', 'rank'], 1], 0.75, 0.38],
+        },
       });
     }
     if (!map.getLayer('anatel-est-link')) {
@@ -559,7 +684,12 @@ export const AnatelPage: React.FC = () => {
         id: 'anatel-est-link',
         type: 'line',
         source: SRC_EST_LINK,
-        paint: { 'line-color': SEI_ACCENT_HEX, 'line-width': 2.2, 'line-dasharray': [3, 2], 'line-opacity': 0.95 },
+        paint: {
+          'line-color': ['case', ['==', ['get', 'rank'], 1], SEI_ACCENT_HEX, '#0EA5E9'],
+          'line-width': ['case', ['==', ['get', 'rank'], 1], 2.4, 1.6],
+          'line-dasharray': [3, 2],
+          'line-opacity': ['case', ['==', ['get', 'rank'], 1], 0.95, 0.55],
+        },
       });
     }
 
@@ -716,26 +846,31 @@ export const AnatelPage: React.FC = () => {
       buildFocusedSectorsGeoJson(sel, selectedTechRef.current, map.getZoom()),
     );
 
-    const topTw = towersRef.current[0];
-    (map.getSource(SRC_EST_LINK) as maplibregl.GeoJSONSource | undefined)?.setData(
-      coords && topTw && topTw.lat != null && topTw.lon != null
-        ? {
-            type: 'FeatureCollection',
-            features: [
-              {
-                type: 'Feature',
-                geometry: {
-                  type: 'LineString',
-                  coordinates: [
-                    [coords.lon, coords.lat],
-                    [topTw.lon, topTw.lat],
-                  ],
-                },
-                properties: {},
-              },
+    const topTowers = towersRef.current;
+    const topTw = topTowers[0];
+    const linkFeatures: GeoJSON.Feature[] = [];
+    if (coords && topTw && topTw.lat != null && topTw.lon != null) {
+      const showSecondaries = topTw.confidence !== 'high';
+      const maxLinks = topTw.confidence === 'tie' ? 3 : showSecondaries ? 2 : 1;
+      for (let i = maxLinks - 1; i >= 0; i--) {
+        const tw = topTowers[i];
+        if (!tw || tw.lat == null || tw.lon == null) continue;
+        if (i > 0 && (tw.probability_pct ?? 0) < 15) continue;
+        linkFeatures.push({
+          type: 'Feature',
+          geometry: {
+            type: 'LineString',
+            coordinates: [
+              [coords.lon, coords.lat],
+              [tw.lon, tw.lat],
             ],
-          }
-        : EMPTY_FC,
+          },
+          properties: { rank: i + 1 },
+        });
+      }
+    }
+    (map.getSource(SRC_EST_LINK) as maplibregl.GeoJSONSource | undefined)?.setData(
+      linkFeatures.length ? { type: 'FeatureCollection', features: linkFeatures } : EMPTY_FC,
     );
   }, []);
 
@@ -1071,19 +1206,18 @@ export const AnatelPage: React.FC = () => {
   const handleFlyToEstimated = useCallback(async () => {
     let towers = localTowers;
     if (!towers.length && pinCacheRef.current && refCoords) {
-      const op = telemetry?.serving?.operator || '';
-      const tech = telemetry?.serving?.rat_name || telemetry?.rat_active_name || telemetry?.tech_badge || '';
-      const band = telemetry?.serving?.band || '';
+      const obs = buildServingRfObservation(telemetry, liveDiagTa, taDistanceM);
       towers = await estimateLocalServingTowers(
         pinCacheRef.current,
         refCoords.lat,
         refCoords.lon,
-        op,
-        tech,
-        band,
+        obs.operator,
+        obs.tech,
+        obs.primaryBand,
         15,
         taDistanceM,
-        Boolean(liveDiagTa?.beam_massive_mimo),
+        Boolean(obs.beamMassiveMimo),
+        obs,
       );
       setLocalTowers(towers);
     }
@@ -1094,7 +1228,7 @@ export const AnatelPage: React.FC = () => {
       return;
     }
     await openStationsByIds([Number(top.station_id)], 15.0);
-  }, [handleLocateMe, liveDiagTa?.beam_massive_mimo, localTowers, notify, openStationsByIds, refCoords, t, taDistanceM, telemetry]);
+  }, [handleLocateMe, liveDiagTa, localTowers, notify, openStationsByIds, refCoords, t, taDistanceM, telemetry]);
 
   /**
    * Forces a brief cellular radio cycle (AT+CFUN=4 -> 1) so the modem performs a fresh RACH
@@ -1151,13 +1285,16 @@ export const AnatelPage: React.FC = () => {
       }
 
       if (captured) {
-        setLiveDiagTa({
+        setLiveDiagTa((prev) => ({
           timing_advance: captured.timing_advance,
           ta_distance_m: captured.ta_distance_m,
           ta_source: captured.ta_source,
           ta_tech: captured.ta_tech,
           ta_scs_khz: captured.ta_scs_khz,
-        });
+          path_loss_db: captured.path_loss_db ?? prev?.path_loss_db ?? null,
+          beam_ports: prev?.beam_ports ?? null,
+          beam_massive_mimo: prev?.beam_massive_mimo ?? false,
+        }));
         const dist = captured.ta_distance_m != null ? `${Math.round(captured.ta_distance_m)} m` : '?';
         notify(
           `TA captured: ${captured.timing_advance ?? '?'} (${dist})${captured.ta_source ? ` · ${captured.ta_source}` : ''}`,
@@ -1834,14 +1971,52 @@ export const AnatelPage: React.FC = () => {
         <Grid size={{ xs: 12, lg: 3.5 }}>
           <Card sx={{ height: '100%' }}>
             <CardHeader
-              title={t('anatel.estimated')}
-              subheader={
-                taDistanceM != null
-                  ? `TA ring: ${Math.round(taDistanceM)} m (TA ${taInfo.ta ?? '?'}${taInfo.source ? ` · ${taInfo.source}` : ''})`
-                  : refCoords
-                  ? `${telemetry?.serving?.operator || 'All ops'} · ${telemetry?.serving?.band || 'any band'}${userLoc ? ' · GPS' : ' · saved antenna'}`
-                  : 'Set location to estimate'
+              title={
+                <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
+                  <span>{t('anatel.estimated')}</span>
+                  {localTowers[0]?.confidence && (
+                    <Chip
+                      size="small"
+                      label={
+                        localTowers[0].confidence === 'high'
+                          ? 'Confiança alta'
+                          : localTowers[0].confidence === 'medium'
+                          ? 'Confiança média'
+                          : 'Empate técnico'
+                      }
+                      color={
+                        localTowers[0].confidence === 'high'
+                          ? 'success'
+                          : localTowers[0].confidence === 'medium'
+                          ? 'warning'
+                          : 'info'
+                      }
+                      variant="outlined"
+                      sx={{ height: 20, fontSize: 10 }}
+                    />
+                  )}
+                </Stack>
               }
+              subheader={(() => {
+                const pl =
+                  liveDiagTa?.path_loss_db ??
+                  telemetry?.serving?.path_loss_db ??
+                  telemetry?.ca?.path_loss_db ??
+                  telemetry?.extra_rf?.path_loss_db ??
+                  null;
+                const parts: string[] = [];
+                if (taDistanceM != null) {
+                  parts.push(`TA ${taInfo.ta ?? '?'} · ${Math.round(taDistanceM)} m`);
+                }
+                if (pl != null) parts.push(`PL ${Math.round(Number(pl))} dB`);
+                if (liveDiagTa?.beam_massive_mimo && liveDiagTa.beam_ports) {
+                  parts.push(`mMIMO ${liveDiagTa.beam_ports}P`);
+                }
+                if (parts.length) return parts.join(' · ');
+                return refCoords
+                  ? `${telemetry?.serving?.operator || 'All ops'} · ${telemetry?.serving?.band || 'any band'}${userLoc ? ' · GPS' : ' · saved antenna'}`
+                  : 'Set location to estimate';
+              })()}
             />
             <CardContent sx={{ maxHeight: 540, overflowY: 'auto' }}>
               {!refCoords ? (
@@ -1873,7 +2048,15 @@ export const AnatelPage: React.FC = () => {
                         p: 1.25,
                         borderRadius: 3,
                         bgcolor: theme.m3.surfaceContainer,
-                        border: `1px solid ${tw.is_sei ? `${SEI_ACCENT_HEX}66` : 'transparent'}`,
+                        border: `1px solid ${
+                          i === 0
+                            ? `${SEI_ACCENT_HEX}88`
+                            : i <= 2 && tw.confidence !== 'high' && (tw.probability_pct ?? 0) >= 15
+                            ? 'rgba(14,165,233,0.45)'
+                            : tw.is_sei
+                            ? `${SEI_ACCENT_HEX}44`
+                            : 'transparent'
+                        }`,
                         cursor: 'pointer',
                         transition: 'border-color 0.15s',
                         '&:hover': { borderColor: theme.palette.primary.main },
@@ -1906,9 +2089,17 @@ export const AnatelPage: React.FC = () => {
                             />
                           )}
                         </Stack>
-                        <Stack direction="row" spacing={0.5} flexShrink={0}>
-                          <Chip size="small" label={`${tw.distance_km} km`} />
-                          <Chip size="small" variant="outlined" label={`${tw.bearing_from_user}°`} />
+                        <Stack direction="row" spacing={0.5} flexShrink={0} alignItems="center">
+                          {tw.probability_pct != null && (
+                            <Chip
+                              size="small"
+                              label={`${tw.probability_pct}%`}
+                              color={i === 0 ? (tw.confidence === 'high' ? 'success' : 'warning') : 'default'}
+                              sx={{ height: 20, fontSize: 11, fontWeight: 700, fontFamily: theme.m3.monoFont }}
+                            />
+                          )}
+                          <Chip size="small" label={`${tw.distance_km} km`} sx={{ height: 20, fontSize: 10 }} />
+                          <Chip size="small" variant="outlined" label={`${tw.bearing_from_user}°`} sx={{ height: 20, fontSize: 10 }} />
                         </Stack>
                       </Stack>
                       <Typography
@@ -1925,6 +2116,19 @@ export const AnatelPage: React.FC = () => {
                         })}{' '}
                         · {tw.city}/{tw.uf} · {tw.bands_text}
                       </Typography>
+                      {tw.reasons && tw.reasons.length > 0 && (
+                        <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap sx={{ mt: 0.6 }}>
+                          {tw.reasons.map((rs, ri) => (
+                            <Chip
+                              key={ri}
+                              size="small"
+                              variant="outlined"
+                              label={rs}
+                              sx={{ height: 18, fontSize: 10, fontFamily: theme.m3.monoFont }}
+                            />
+                          ))}
+                        </Stack>
+                      )}
                     </Box>
                   ))}
                 </Stack>

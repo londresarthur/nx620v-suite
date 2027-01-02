@@ -401,6 +401,9 @@ func run(st *Store, sh Runner) error {
 		}()
 	}
 	go srv.wifi.MigrateFromT4()
+	if srv.sleep != nil {
+		go srv.sleep.RecoverOnStartup()
+	}
 	go func() {
 		_, _, _ = srv.sys.ensureRALifetime()
 		srv.sys.reattachDiagHub()

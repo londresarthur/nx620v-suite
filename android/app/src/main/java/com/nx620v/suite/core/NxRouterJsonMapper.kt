@@ -43,6 +43,10 @@ import com.nx620v.suite.data.HardwareOverview
 import com.nx620v.suite.data.LanClientInfo
 import com.nx620v.suite.data.LedInfo
 import com.nx620v.suite.data.LockState
+import com.nx620v.suite.data.QuickDiagCheckInfo
+import com.nx620v.suite.data.QuickDiagResultInfo
+import com.nx620v.suite.data.SleepRecordInfo
+import com.nx620v.suite.data.SleepStatusInfo
 import com.nx620v.suite.data.NetloadState
 import com.nx620v.suite.data.OoklaServer
 import com.nx620v.suite.data.OoklaStatus
@@ -184,6 +188,7 @@ object NxRouterJsonMapper {
         taTech = o.strNull("ta_tech"),
         taScsKhz = o.intNull("ta_scs_khz"),
         taUpdatedAt = o.longNull("ta_updated_at"),
+        pathLossDb = o.intNull("path_loss_db"),
     )
 
     private fun parseCarrier(o: JsonObject): CaCarrierInfo = CaCarrierInfo(
@@ -623,6 +628,58 @@ object NxRouterJsonMapper {
             raLifetimeSec = o.obj("ipv6_ra").intNull("lifetime_sec"),
             lanWiredCount = o.obj("lan_client_counts").intNull("wired") ?: 0,
             lanWifiCount = o.obj("lan_client_counts").intNull("wifi") ?: 0,
+            sleep = parseSleepStatus(o.obj("sleep")),
+        )
+    }
+
+    fun parseSleepStatus(o: JsonObject?): SleepStatusInfo {
+        if (o == null) return SleepStatusInfo()
+        val lastObj = o.obj("last_sleep")
+        val last = if (lastObj != null) {
+            SleepRecordInfo(
+                level = lastObj.strOr("level"),
+                levelLabel = lastObj.strOr("level_label"),
+                durationSec = lastObj.dblNull("duration_sec") ?: 0.0,
+                wakeReason = lastObj.strOr("wake_reason"),
+                wifiSec = lastObj.dblNull("wifi_sec") ?: 0.0,
+                pdnSec = lastObj.dblNull("pdn_sec") ?: 0.0,
+                pdnOk = lastObj.boolNull("pdn_ok") ?: true,
+                error = lastObj.strOr("error"),
+            )
+        } else null
+        return SleepStatusInfo(
+            s3Supported = o.boolNull("s3_supported") ?: false,
+            rtcSupported = o.boolNull("rtc_supported") ?: false,
+            wpsWakeReady = o.boolNull("wps_wake_ready") ?: false,
+            wpsError = o.strOr("wps_error"),
+            sleeping = o.boolNull("sleeping") ?: false,
+            transitioning = o.boolNull("transitioning") ?: false,
+            level = o.strOr("level"),
+            levelLabel = o.strOr("level_label"),
+            timerSec = o.intNull("timer_sec") ?: 0,
+            remainingSec = o.intNull("remaining_sec") ?: 0,
+            maxTimerDays = o.intNull("max_timer_days") ?: 90,
+            lastSleep = last,
+        )
+    }
+
+    fun parseQuickDiag(o: JsonObject): QuickDiagResultInfo {
+        val checks = o.arr("checks").map { c ->
+            QuickDiagCheckInfo(
+                id = c.strOr("id"),
+                name = c.strOr("name"),
+                status = c.strOr("status"),
+                ms = c.dblNull("ms"),
+                detail = c.strOr("detail"),
+            )
+        }
+        return QuickDiagResultInfo(
+            ok = o.boolNull("ok") ?: false,
+            tone = o.strOr("tone", "error"),
+            verdict = o.strOr("verdict"),
+            totalMs = o.longNull("total_ms") ?: 0L,
+            checkedAt = o.longNull("checked_at") ?: 0L,
+            checks = checks,
         )
     }
 
