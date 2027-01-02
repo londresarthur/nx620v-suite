@@ -835,12 +835,12 @@ func (b *Bot) sleepMenu(ctx context.Context, arg string) {
 		rows = append(rows,
 			[]Button{ask("s3_fast",
 				"2 · S3 Rápido CFUN=4 (PDN ~16 s)", "2 · S3 Fast CFUN=4 (PDN ~16 s)",
-				"ATENÇÃO: desliga Wi-Fi, Ethernet e rádio 4G/5G (SIM mantido). Este bot perde contato até acordar pelo botão físico WPS ou Timer RTC.",
-				"WARNING: turns off Wi-Fi, Ethernet and cellular radio (SIM kept). This bot loses contact until woken by the physical WPS button or RTC Timer.")},
+				"ATENÇÃO: desliga CPUs, ventoinha, Wi-Fi, Ethernet e rádio 4G/5G (SIM mantido). Este bot perde contato até acordar pelo botão físico WPS ou Timer RTC.",
+				"WARNING: turns off CPUs, fan, Wi-Fi, Ethernet and cellular radio (SIM kept). This bot loses contact until woken by the physical WPS button or RTC Timer.")},
 			[]Button{ask("s3_max",
 				"3 · S3 Máximo CFUN=0 (PDN ~19 s)", "3 · S3 Max CFUN=0 (PDN ~19 s)",
-				"ATENÇÃO: desliga Wi-Fi, Ethernet, rádio 4G/5G e chip SIM (atenção se usar PIN). Este bot perde contato até acordar via WPS ou Timer RTC.",
-				"WARNING: turns off Wi-Fi, Ethernet, cellular radio and SIM power (watch out if SIM PIN is set). This bot loses contact until woken via WPS or RTC Timer.")},
+				"ATENÇÃO: desliga CPUs, ventoinha, Wi-Fi, Ethernet, rádio 4G/5G e chip SIM (atenção se usar PIN). Este bot perde contato até acordar via WPS ou Timer RTC.",
+				"WARNING: turns off CPUs, fan, Wi-Fi, Ethernet, cellular radio and SIM power (watch out if SIM PIN is set). This bot loses contact until woken via WPS or RTC Timer.")},
 		)
 	}
 

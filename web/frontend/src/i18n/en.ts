@@ -463,7 +463,7 @@ const en = {
     sleepWpsUnavailable: 'WPS Wake: Unavailable',
     sleepLevelLabel: 'Sleep level',
     sleepLevelHelp:
-      'Level 1 · Eco Connected (PDN: 0 s · Wi-Fi: ~9 s): turns off 2.4/5 GHz Wi-Fi and LEDs and sets CPU to powersave while keeping 4G/5G and Ethernet active. Wakes via WPS, Telegram (/wake), SMS (WAKE), web/app or timer.\n\nLevel 2 · S3 Fast — CFUN=4 (PDN: ~16 s · Wi-Fi: ~9 s): suspend-to-RAM (S3). Powers down CPUs, Wi-Fi (PCIe), 2.5G Ethernet, LEDs and cellular radio while keeping the SIM ready. Wakes via physical WPS button or RTC Timer.\n\nLevel 3 · S3 Max — CFUN=0 (PDN: ~19 s · Wi-Fi: ~9 s): same as S3 Fast plus cuts SIM power (~3 s slower; avoid if SIM PIN is enabled). Wakes via WPS or RTC Timer.',
+      'Level 1 · Eco Connected (PDN: 0 s · Wi-Fi: ~9 s): turns off 2.4/5 GHz Wi-Fi and LEDs and sets CPU to powersave while keeping 4G/5G and Ethernet active. Wakes via WPS, Telegram (/wake), SMS (WAKE), web/app or timer.\n\nLevel 2 · S3 Fast — CFUN=4 (PDN: ~16 s · Wi-Fi: ~9 s): suspend-to-RAM (S3). Powers down CPUs, cooling fan, Wi-Fi (PCIe), 2.5G Ethernet, LEDs and cellular radio while keeping the SIM ready. Wakes via physical WPS button or RTC Timer.\n\nLevel 3 · S3 Max — CFUN=0 (PDN: ~19 s · Wi-Fi: ~9 s): same as S3 Fast plus cuts SIM power (~3 s slower; avoid if SIM PIN is enabled). Wakes via WPS or RTC Timer.',
     sleepOptEco: 'Level 1 · Eco Connected — PDN 0 s (Telegram / SMS / WPS)',
     sleepOptS3Fast: 'Level 2 · S3 Fast (CFUN=4) — PDN ~16 s (Recommended)',
     sleepOptS3Max: 'Level 3 · S3 Max (CFUN=0) — PDN ~19 s (SIM Off)',
@@ -471,7 +471,7 @@ const en = {
     sleepHowWake: 'How to wake up',
     sleepEcoOff: '2.4/5 GHz Wi-Fi, front LEDs, CPU powersave',
     sleepEcoWake: 'WPS, Telegram (/wake), SMS (WAKE), Ethernet/VPN',
-    sleepS3FastOff: 'CPUs (S3), Wi-Fi (PCIe), 2.5G Ethernet, LEDs, 4G/5G radio',
+    sleepS3FastOff: 'CPUs (S3), cooling fan, Wi-Fi (PCIe), 2.5G Ethernet, LEDs, 4G/5G radio',
     sleepS3MaxOff: 'Everything in S3 Fast + SIM card power',
     sleepS3Wake: 'Physical WPS button',
     sleepTimerLabel: 'Wake timer',

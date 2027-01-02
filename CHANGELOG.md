@@ -4,6 +4,21 @@ Registro de todas as alterações relevantes do projeto **nx620v-suite**, organi
 
 ---
 
+## v2.3.1 (2027-01-02) — Hotfix de Suspensão S3 (Desligamento da Ventoinha, Guarda 160 MHz, Diag Stream, LED Telefone e CLAT)
+
+### Suspensão & Economia de Energia (`nx-router/`, `web/`, `android/`, `telegram/`)
+- **Desligamento garantido da ventoinha antes do S3 (`fan.go`, `sleep.go`):** adiciona `SuspendForSleep()` / `ResumeFromSleep()` no controlador do cooler — pausa o `thermal_engine`, congela o loop `fan.evaluate()` e força `/lib/fan_speed set 0` (0 RPM) antes de entrar em S3 em qualquer modo (`factory`, `curve`, `manual` ou `boost`), restaurando automaticamente o modo configurado ao acordar (e na auto-recuperação pós-crash).
+- **Isolamento do loop de telemetria e da guarda Wi-Fi 160 MHz (`server.go`, `sleep.go`):**
+  - Pausa a guarda de 160 MHz (`s.wifi.pending`) enquanto o roteador está em `Eco Conectado` ou `S3`, evitando que o driver tente religar `rai0` durante o sono.
+  - Suspende coletas de telemetria (`s.Loop`) durante a janela de entrada/saída S3, evitando concorrência de `iwpriv`/`mobile_cli` nos 2 s de acomodação antes do `echo mem`.
+- **Integração completa de subsistemas em volta do S3:**
+  - Pausa `diag-stream` (`emdlogger1`) antes do S3 e retoma automaticamente na mesma porta após acordar (evitando tráfego CCIF acordar o S3 prematuramente).
+  - Apaga/restaura também o LED de Telefone (`PHN` em `/proc/tp_led`) junto com os LEDs frontais.
+  - Dispara reconciliação imediata do `464XLAT/CLAT` ao voltar o PDN e aceita resposta IPv4 (`1.1.1.1`) ou IPv6 (`2606:4700:4700::1111`) na medição de recuperação do PDN.
+- **Refinamentos de UI (Web & Android):** elimina o flash transitório de "WPS indisponível" enquanto `/api/power/sleep` carrega na Web, atualiza descrições dos níveis S3 incluindo a ventoinha e remove o aviso de API depreciada em `menuAnchor` no Android.
+
+---
+
 ## v2.3.0 (2027-01-02) — Suspensão Profunda S3 & Eco Conectado (WPS/Timer/Telegram/SMS), Estimador Bayesiano de ERBs (Fase 1) e Diagnóstico Rápido de Conectividade
 
 ### Suspensão & Economia de Energia (`nx-router/`, `tools/nx_wps_wake/`, `web/`, `android/`, `telegram/`)

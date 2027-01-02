@@ -99,6 +99,7 @@ export const SleepPowerCard: React.FC = () => {
     return () => window.clearInterval(id);
   }, [loadStatus]);
 
+  const loaded = status !== null;
   const maxDays = status?.max_timer_days ?? 90;
   const s3Supported = status?.s3_supported ?? true;
   const wpsReady = status?.wps_wake_ready ?? false;
@@ -130,7 +131,7 @@ export const SleepPowerCard: React.FC = () => {
   }[level];
 
   let wakeText = levelMeta.wake;
-  if (isS3 && !wpsReady) {
+  if (loaded && isS3 && !wpsReady) {
     wakeText = timerOn && totalMin > 0
       ? `Timer RTC (${timerLabel})`
       : t('hardware.sleepWpsUnavailable');
@@ -140,17 +141,17 @@ export const SleepPowerCard: React.FC = () => {
 
   let blockedReason = '';
   let warnBanner = '';
-  if (isS3 && !s3Supported) {
+  if (loaded && isS3 && !s3Supported) {
     blockedReason = t('hardware.sleepS3Unsupported');
-  } else if (isS3 && !wpsReady && totalMin <= 0) {
+  } else if (loaded && isS3 && !wpsReady && totalMin <= 0) {
     blockedReason = t('hardware.sleepWpsBlocked');
-  } else if (isS3 && !wpsReady && totalMin > 0) {
+  } else if (loaded && isS3 && !wpsReady && totalMin > 0) {
     warnBanner = t('hardware.sleepWpsTimerOnly', { time: timerLabel });
   } else if (timerOn && totalMin <= 0) {
     blockedReason = t('hardware.sleepTimerZeroHint');
   }
 
-  const canSuspend = !busy && !isEcoActive && !status?.transitioning && !blockedReason;
+  const canSuspend = loaded && !busy && !isEcoActive && !status?.transitioning && !blockedReason;
 
   const stepUnit = (unit: 'd' | 'h' | 'm', delta: number) => {
     if (unit === 'd') {
@@ -226,15 +227,17 @@ export const SleepPowerCard: React.FC = () => {
         title={t('hardware.sleepTitle')}
         subheader={t('hardware.sleepSubtitle')}
         action={
-          <Chip
-            size="small"
-            label={wpsReady ? t('hardware.sleepWpsReady') : t('hardware.sleepWpsUnavailable')}
-            sx={{
-              fontFamily: theme.m3.monoFont,
-              bgcolor: wpsReady ? theme.m3.successContainer : theme.m3.warningContainer,
-              color: wpsReady ? theme.m3.onSuccessContainer : theme.m3.onWarningContainer,
-            }}
-          />
+          loaded ? (
+            <Chip
+              size="small"
+              label={wpsReady ? t('hardware.sleepWpsReady') : t('hardware.sleepWpsUnavailable')}
+              sx={{
+                fontFamily: theme.m3.monoFont,
+                bgcolor: wpsReady ? theme.m3.successContainer : theme.m3.warningContainer,
+                color: wpsReady ? theme.m3.onSuccessContainer : theme.m3.onWarningContainer,
+              }}
+            />
+          ) : undefined
         }
       />
       <CardContent>

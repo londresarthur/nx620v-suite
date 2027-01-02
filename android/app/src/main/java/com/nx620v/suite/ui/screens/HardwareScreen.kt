@@ -36,6 +36,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuAnchorType
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilledTonalButton
@@ -917,7 +918,7 @@ private fun SleepPowerSectionCard(
     val whatOff = when (selectedLevel) {
         "eco" -> "Wi-Fi 2.4/5 GHz, LEDs frontais, CPU em economia"
         "s3_max" -> "Tudo do S3 Rápido + alimentação do chip SIM"
-        else -> "CPUs (S3), Wi-Fi (PCIe), Ethernet 2.5G, LEDs, rádio 4G/5G"
+        else -> "CPUs (S3), ventoinha, Wi-Fi (PCIe), Ethernet 2.5G, LEDs, rádio 4G/5G"
     }
     val baseWake = if (selectedLevel == "eco") {
         "WPS, Telegram (/acordar), SMS (ACORDAR/WAKE), cabo/VPN"
@@ -1036,7 +1037,7 @@ private fun SleepPowerSectionCard(
             NxHelpLabel(
                 text = "Nível de suspensão",
                 tip = "Nível 1 · Eco Conectado (PDN: 0 s · Wi-Fi: ~9 s): desliga Wi-Fi 2.4/5 GHz e LEDs e coloca a CPU em economia, mantendo 4G/5G e Ethernet ativos. Acorda via WPS, Telegram (/acordar), SMS (ACORDAR/WAKE), painel ou timer.\n\n" +
-                    "Nível 2 · S3 Rápido — CFUN=4 (PDN: ~16 s · Wi-Fi: ~9 s): suspensão profunda em RAM (S3). Desliga CPUs, Wi-Fi (PCIe), Ethernet 2.5G, LEDs e rádio 4G/5G, mantendo o chip SIM pronto. Acorda via botão físico WPS ou Timer RTC.\n\n" +
+                    "Nível 2 · S3 Rápido — CFUN=4 (PDN: ~16 s · Wi-Fi: ~9 s): suspensão profunda em RAM (S3). Desliga CPUs, ventoinha, Wi-Fi (PCIe), Ethernet 2.5G, LEDs e rádio 4G/5G, mantendo o chip SIM pronto. Acorda via botão físico WPS ou Timer RTC.\n\n" +
                     "Nível 3 · S3 Máximo — CFUN=0 (PDN: ~19 s · Wi-Fi: ~9 s): igual ao S3 Rápido e também corta a alimentação do chip SIM (~3 s mais lento; evite se o SIM exigir PIN). Acorda via WPS ou Timer RTC.",
             )
             StatusPill(text = pdnBadge, color = MaterialTheme.colorScheme.primary)
@@ -1053,7 +1054,7 @@ private fun SleepPowerSectionCard(
                 readOnly = true,
                 enabled = !isEcoActive && !busy,
                 trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = dropdownExpanded) },
-                modifier = Modifier.fillMaxWidth().menuAnchor(),
+                modifier = Modifier.fillMaxWidth().menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable, enabled = !isEcoActive && !busy),
                 singleLine = true,
             )
             ExposedDropdownMenu(

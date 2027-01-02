@@ -33,7 +33,7 @@ import (
 //go:embed all:web
 var webFS embed.FS
 
-const version = "2.3.0"
+const version = "2.3.1"
 
 const masked = "••••"
 
@@ -143,6 +143,31 @@ func NewServer(st *Store, m *Modem, api DataModel) (*Server, error) {
 		s.poke()
 		s.broadcastState("/api/power/sleep")
 	})
+	s.sleep.fan = s.fan
+	s.sleep.phoneLED = setPhoneLED
+	s.sleep.phoneLEDEnabled = func() bool { return s.store.S("status_led_phone") == "1" }
+	s.sleep.diagPause = func() int {
+		st, err := s.sys.diagStatus()
+		if err != nil || !boolean(st["running"]) {
+			return 0
+		}
+		port := 10001
+		if p, ok := toFloat(st["port"]); ok && p >= 1024 && p <= 65535 {
+			port = int(p)
+		}
+		_, _ = s.sys.setDiag(false, port)
+		return port
+	}
+	s.sleep.diagResume = func(port int) {
+		if port >= 1024 && port <= 65535 {
+			_, _ = s.sys.setDiag(true, port)
+		}
+	}
+	s.sleep.onPDNBack = func() {
+		if s.clat != nil {
+			go s.clat.Reconcile(context.Background())
+		}
+	}
 	s.sleep.onWake = func(rec SleepRecord) {
 		if s.tg == nil || rec.WakeReason == "telegram" {
 			return
@@ -158,7 +183,8 @@ func NewServer(st *Store, m *Modem, api DataModel) (*Server, error) {
 	}
 	s.sys.restartUbus = s.ubus.Restart
 	s.wifi.pending = func() bool {
-		return boolean(s.rebootPrompt()["pending"]) || s.bootAutoApplying.Load() || s.bootWifi160Skipped()
+		return boolean(s.rebootPrompt()["pending"]) || s.bootAutoApplying.Load() || s.bootWifi160Skipped() ||
+			(s.sleep != nil && s.sleep.IsSleepingOrTransitioning())
 	}
 	var err error
 	s.rec, err = NewSessions(filepath.Join(s.tmp, "nx-router-sessions"))
@@ -1156,6 +1182,15 @@ func (s *Server) Loop(stop <-chan struct{}) {
 		}()
 	}
 	for {
+		if s.sleep != nil && s.sleep.InS3() {
+			select {
+			case <-stop:
+				return
+			case <-s.wake:
+			case <-time.After(time.Second):
+			}
+			continue
+		}
 		n := need{tabs: s.visibleTabs(), rec: s.rec.Recording() != nil, starlink: s.sl.Active(), fan: s.fan.On(), busy: s.esim.Busy()}
 		s.ubus.Need(n.starlink || n.any("eng"))
 		var next <-chan time.Time

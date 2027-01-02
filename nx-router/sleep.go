@@ -43,28 +43,40 @@ type SleepRecord struct {
 // sleepVolatileState e gravado em /tmp/nx_sleep_state.json (RAM) para auto-recuperacao
 // caso o processo nx-router reinicie no meio de uma suspensao sem reboot do roteador.
 type sleepVolatileState struct {
-	Level      string   `json:"level"`
-	SavedWifi  []string `json:"saved_wifi"`
-	SavedGov   string   `json:"saved_gov,omitempty"`
-	StartedAt  int64    `json:"started_at"`
-	TimerSec   int      `json:"timer_sec"`
+	Level     string   `json:"level"`
+	SavedWifi []string `json:"saved_wifi"`
+	SavedGov  string   `json:"saved_gov,omitempty"`
+	DiagPort  int      `json:"diag_port,omitempty"`
+	StartedAt int64    `json:"started_at"`
+	TimerSec  int      `json:"timer_sec"`
+}
+
+type sleepFanController interface {
+	SuspendForSleep() error
+	ResumeFromSleep() error
 }
 
 type SleepService struct {
 	modem *Modem
 	sh    Runner
 	vw    interface{ HoldNetwork() func() }
+	fan   sleepFanController
 
-	sysRoot   string
-	procRoot  string
-	stateFile string
-	koPath    string
-	isLinux   func() bool
-	now       func() time.Time
-	sleepFn   func(time.Duration)
-	smsInbox  func() ([]smsItem, error)
-	onChange  func()
-	onWake    func(SleepRecord)
+	sysRoot         string
+	procRoot        string
+	stateFile       string
+	koPath          string
+	isLinux         func() bool
+	now             func() time.Time
+	sleepFn         func(time.Duration)
+	smsInbox        func() ([]smsItem, error)
+	phoneLED        func(bool)
+	phoneLEDEnabled func() bool
+	diagPause       func() int
+	diagResume      func(int)
+	onPDNBack       func()
+	onChange        func()
+	onWake          func(SleepRecord)
 
 	opMu    sync.Mutex // serializa transicoes sleep/wake (evita corrida ifconfig up/down no mt_wifi)
 	stateMu sync.Mutex
@@ -256,6 +268,18 @@ func (s *SleepService) Close() {
 	}
 }
 
+func (s *SleepService) IsSleepingOrTransitioning() bool {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.sleeping || s.transitioning
+}
+
+func (s *SleepService) InS3() bool {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return (s.sleeping || s.transitioning) && isS3Level(s.activeLevel)
+}
+
 func (s *SleepService) restoreAfterInterrupted(st *sleepVolatileState) {
 	if s.s3Supported() {
 		_ = os.WriteFile(filepath.Join(s.sysRoot, "power", "autosleep"), []byte("mem\n"), 0o644)
@@ -264,6 +288,12 @@ func (s *SleepService) restoreAfterInterrupted(st *sleepVolatileState) {
 		_ = os.WriteFile(filepath.Join(s.sysRoot, "class", "rtc", "rtc0", "wakealarm"), []byte("0\n"), 0o644)
 	}
 	_ = os.WriteFile(filepath.Join(s.procRoot, "tp_led_switch"), []byte("1\n"), 0o644)
+	if s.phoneLED != nil && s.phoneLEDEnabled != nil && s.phoneLEDEnabled() {
+		s.phoneLED(true)
+	}
+	if s.fan != nil && isS3Level(st.Level) {
+		_ = s.fan.ResumeFromSleep()
+	}
 	if st.SavedGov != "" {
 		s.setCPUGovernor(st.SavedGov)
 	} else if st.Level == sleepLevelEco {
@@ -274,6 +304,9 @@ func (s *SleepService) restoreAfterInterrupted(st *sleepVolatileState) {
 	}
 	if isS3Level(st.Level) {
 		s.restoreModemCFUN1()
+		if st.DiagPort > 0 && s.diagResume != nil {
+			s.diagResume(st.DiagPort)
+		}
 	}
 }
 
@@ -526,6 +559,9 @@ func (s *SleepService) enterEco(timerSec int, _ string) {
 	})
 
 	_ = os.WriteFile(filepath.Join(s.procRoot, "tp_led_switch"), []byte("0\n"), 0o644)
+	if s.phoneLED != nil {
+		s.phoneLED(false)
+	}
 	s.setCPUGovernor("powersave")
 	s.setWifiIfacesDown(wifiUp)
 
@@ -665,6 +701,9 @@ func (s *SleepService) Wake(reason string) (M, error) {
 
 	tWake := s.now()
 	_ = os.WriteFile(filepath.Join(s.procRoot, "tp_led_switch"), []byte("1\n"), 0o644)
+	if s.phoneLED != nil && s.phoneLEDEnabled != nil && s.phoneLEDEnabled() {
+		s.phoneLED(true)
+	}
 	if prevGov != "" {
 		s.setCPUGovernor(prevGov)
 	} else {
@@ -718,7 +757,7 @@ func (s *SleepService) restoreModemCFUN1() {
 func (s *SleepService) waitPDNReady(since time.Time, maxWait time.Duration) (float64, bool) {
 	deadline := s.now().Add(maxWait)
 	for s.now().Before(deadline) {
-		out, err := s.sh.Run("ping -c 1 -W 1 1.1.1.1 >/dev/null 2>&1 && echo OK", 4*time.Second)
+		out, err := s.sh.Run("(ping -c 1 -W 1 1.1.1.1 >/dev/null 2>&1 || ping6 -c 1 -W 1 2606:4700:4700::1111 >/dev/null 2>&1) && echo OK", 5*time.Second)
 		if err == nil && strings.Contains(out, "OK") {
 			return roundN(s.now().Sub(since).Seconds(), 1), true
 		}
@@ -782,11 +821,18 @@ func (s *SleepService) runS3Cycle(level string, timerSec int, _ string) {
 		releaseVW = s.vw.HoldNetwork()
 	}
 
+	// Pausa diag-stream (emdlogger1) se estiver rodando para evitar trafego CCIF acordando o S3
+	diagPort := 0
+	if s.diagPause != nil {
+		diagPort = s.diagPause()
+	}
+
 	wifiUp := s.detectActiveWifiIfaces()
 	now := s.now()
 	s.writeVolatileState(sleepVolatileState{
 		Level:     level,
 		SavedWifi: wifiUp,
+		DiagPort:  diagPort,
 		StartedAt: now.Unix(),
 		TimerSec:  timerSec,
 	})
@@ -800,8 +846,16 @@ func (s *SleepService) runS3Cycle(level string, timerSec int, _ string) {
 	s.savedWifi = wifiUp
 	s.stateMu.Unlock()
 
-	// 1. Apaga LEDs, desliga RF celular (CFUN=4/0) e derruba interfaces Wi-Fi sequencialmente
+	// 1. Desliga ventoinha (gear 0 / 0 RPM), apaga LEDs, desliga RF celular (CFUN=4/0) e derruba Wi-Fi sequencialmente
+	if s.fan != nil {
+		if err := s.fan.SuspendForSleep(); err != nil {
+			log.Printf("sleep: aviso ao desligar ventoinha: %v", err)
+		}
+	}
 	_ = os.WriteFile(filepath.Join(s.procRoot, "tp_led_switch"), []byte("0\n"), 0o644)
+	if s.phoneLED != nil {
+		s.phoneLED(false)
+	}
 	_, _ = s.modem.AT(cfunOff, 10*time.Second, false)
 	s.setWifiIfacesDown(wifiUp)
 
@@ -827,12 +881,20 @@ func (s *SleepService) runS3Cycle(level string, timerSec int, _ string) {
 	s3Err := os.WriteFile(filepath.Join(s.sysRoot, "power", "state"), []byte("mem\n"), 0o644)
 	tWake := s.now()
 
-	// 5. Acordou! Restaura imediatamente autosleep, wakealarm e LEDs
+	// 5. Acordou! Restaura imediatamente autosleep, wakealarm, LEDs e controle da ventoinha
 	_ = os.WriteFile(autosleepPath, []byte("mem\n"), 0o644)
 	if s.rtcSupported() {
 		_ = os.WriteFile(rtcAlarmPath, []byte("0\n"), 0o644)
 	}
 	_ = os.WriteFile(filepath.Join(s.procRoot, "tp_led_switch"), []byte("1\n"), 0o644)
+	if s.phoneLED != nil && s.phoneLEDEnabled != nil && s.phoneLEDEnabled() {
+		s.phoneLED(true)
+	}
+	if s.fan != nil {
+		if err := s.fan.ResumeFromSleep(); err != nil {
+			log.Printf("sleep: aviso ao restaurar ventoinha: %v", err)
+		}
+	}
 
 	reason, spmSec := s.parseWakeDmesg()
 	if reason == "unknown" && s3Err != nil {
@@ -842,13 +904,19 @@ func (s *SleepService) runS3Cycle(level string, timerSec int, _ string) {
 	// 6. Recuperacao otimizada sem contencao no shell:
 	// Primeiro envia AT+CFUN=1 (<1s) para o modem MD1 iniciar o attach 5G/4G imediatamente em hardware;
 	// em seguida sobe as interfaces Wi-Fi (~9s) enquanto o modem reconecta em paralelo;
-	// por fim aguarda o PDN responder ping 1.1.1.1 medindo o tempo total a partir de tWake.
+	// por fim aguarda o PDN responder ping 1.1.1.1 / IPv6 medindo o tempo total a partir de tWake.
 	s.restoreModemCFUN1()
 	tW := s.now()
 	s.setWifiIfacesUp(wifiUp)
 	wifiSec := roundN(s.now().Sub(tW).Seconds(), 1)
 	pdnSec, pdnOK := s.waitPDNReady(tWake, 45*time.Second)
 
+	if s.onPDNBack != nil {
+		s.onPDNBack()
+	}
+	if diagPort > 0 && s.diagResume != nil {
+		s.diagResume(diagPort)
+	}
 	if releaseVW != nil {
 		releaseVW()
 	}

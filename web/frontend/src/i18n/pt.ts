@@ -465,7 +465,7 @@ const pt: TranslationSchema = {
     sleepWpsUnavailable: 'WPS Wake: Indisponível',
     sleepLevelLabel: 'Nível de suspensão',
     sleepLevelHelp:
-      'Nível 1 · Eco Conectado (PDN: 0 s · Wi-Fi: ~9 s): desliga Wi-Fi 2.4/5 GHz e LEDs e coloca a CPU em economia, mantendo 4G/5G e Ethernet ativos. Acorda via WPS, Telegram (/acordar), SMS (ACORDAR/WAKE), painel ou timer.\n\nNível 2 · S3 Rápido — CFUN=4 (PDN: ~16 s · Wi-Fi: ~9 s): suspensão profunda em RAM (S3). Desliga CPUs, Wi-Fi (PCIe), Ethernet 2.5G, LEDs e rádio 4G/5G, mantendo o chip SIM pronto. Acorda via botão físico WPS ou Timer RTC.\n\nNível 3 · S3 Máximo — CFUN=0 (PDN: ~19 s · Wi-Fi: ~9 s): igual ao S3 Rápido e também corta a alimentação do chip SIM (~3 s mais lento; evite se o SIM exigir PIN). Acorda via WPS ou Timer RTC.',
+      'Nível 1 · Eco Conectado (PDN: 0 s · Wi-Fi: ~9 s): desliga Wi-Fi 2.4/5 GHz e LEDs e coloca a CPU em economia, mantendo 4G/5G e Ethernet ativos. Acorda via WPS, Telegram (/acordar), SMS (ACORDAR/WAKE), painel ou timer.\n\nNível 2 · S3 Rápido — CFUN=4 (PDN: ~16 s · Wi-Fi: ~9 s): suspensão profunda em RAM (S3). Desliga CPUs, ventoinha, Wi-Fi (PCIe), Ethernet 2.5G, LEDs e rádio 4G/5G, mantendo o chip SIM pronto. Acorda via botão físico WPS ou Timer RTC.\n\nNível 3 · S3 Máximo — CFUN=0 (PDN: ~19 s · Wi-Fi: ~9 s): igual ao S3 Rápido e também corta a alimentação do chip SIM (~3 s mais lento; evite se o SIM exigir PIN). Acorda via WPS ou Timer RTC.',
     sleepOptEco: 'Nível 1 · Eco Conectado — PDN 0 s (Telegram / SMS / WPS)',
     sleepOptS3Fast: 'Nível 2 · S3 Rápido (CFUN=4) — PDN ~16 s (Recomendado)',
     sleepOptS3Max: 'Nível 3 · S3 Máximo (CFUN=0) — PDN ~19 s (Desliga SIM)',
@@ -473,7 +473,7 @@ const pt: TranslationSchema = {
     sleepHowWake: 'Como acordar',
     sleepEcoOff: 'Wi-Fi 2.4/5 GHz, LEDs frontais, CPU em economia',
     sleepEcoWake: 'WPS, Telegram (/acordar), SMS (ACORDAR/WAKE), cabo/VPN',
-    sleepS3FastOff: 'CPUs (S3), Wi-Fi (PCIe), Ethernet 2.5G, LEDs, rádio 4G/5G',
+    sleepS3FastOff: 'CPUs (S3), ventoinha, Wi-Fi (PCIe), Ethernet 2.5G, LEDs, rádio 4G/5G',
     sleepS3MaxOff: 'Tudo do S3 Rápido + alimentação do chip SIM',
     sleepS3Wake: 'Botão físico WPS',
     sleepTimerLabel: 'Despertar por timer',

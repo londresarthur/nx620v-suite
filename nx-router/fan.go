@@ -21,9 +21,10 @@ type Fan struct {
 	guard  func() // vigia que devolve o controle ao firmware se o painel morrer
 	cfg    fanCfg
 	tach   bool
-	urgent bool
-	boost  int // contador de boosts ativos (ex.: Speedtest TURBO)
-	last   M   // ultima leitura (rpm, pico)
+	urgent   bool
+	sleeping bool // pausado durante S3 (ventoinha forcada em gear 0 / OFF)
+	boost    int  // contador de boosts ativos (ex.: Speedtest TURBO)
+	last     M    // ultima leitura (rpm, pico)
 }
 
 type fanCfg struct {
@@ -204,6 +205,9 @@ func (f *Fan) evaluate(read M) M {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.last = read
+	if f.sleeping {
+		return f.status()
+	}
 	fresh := !f.held && f.cfg.mode != "factory"
 	if f.cfg.mode != "factory" {
 		f.tachometer()
@@ -291,6 +295,38 @@ func (f *Fan) Status() M { f.mu.Lock(); defer f.mu.Unlock(); return f.status() }
 
 // On diz se o painel controla a ventoinha (modo manual ou curva).
 func (f *Fan) On() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.cfg.mode != "factory" }
+
+// SuspendForSleep pausa o controle (inclusive thermal_engine) e desliga a ventoinha (gear 0 / 0 RPM) antes do S3.
+func (f *Fan) SuspendForSleep() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sleeping = true
+	f.hold()
+	return f.apply(0)
+}
+
+// ResumeFromSleep retoma o modo configurado da ventoinha (factory, manual, curve ou boost) apos acordar do S3.
+func (f *Fan) ResumeFromSleep() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sleeping = false
+	if f.boost > 0 {
+		return f.apply(3)
+	}
+	switch f.cfg.mode {
+	case "factory":
+		_, err := f.m.run("killall -CONT thermal_engine 2>/dev/null || true", 6)
+		return err
+	case "manual":
+		return f.apply(f.cfg.gear)
+	case "curve":
+		if t, ok := toFloat(f.last["peak_temp"]); ok {
+			return f.apply(curveGear(f.cfg, t, 0))
+		}
+		return f.apply(0)
+	}
+	return nil
+}
 
 // release devolve a ventoinha ao firmware quando o painel encerra.
 func (f *Fan) release() {

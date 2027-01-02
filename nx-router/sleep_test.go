@@ -252,3 +252,67 @@ func TestSleepRecoverOnStartupRestoresInterruptedState(t *testing.T) {
 		t.Fatalf("RecoverOnStartup deveria restaurar AT+CFUN=1 e Wi-Fi UP, comandos:\n%s", joined)
 	}
 }
+
+func TestSleepS3SuspendsAndResumesFanDiagAndPhoneLED(t *testing.T) {
+	sys, proc, state := setupFakeSysfs(t, true, true, true)
+	sh := &fakeSleepRunner{
+		pingOK: true,
+		dmesg:  "[ 100.1] [SPM] Suspended for 10.000 seconds\n[ 100.6] Resume caused by IRQ 134, WPS_KEY\n",
+	}
+	st, err := openStore(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewModem(sh)
+	fan := NewFan(m, st)
+	// Simula cooler rodando em manual TURBO (gear 3) antes de suspender
+	if _, err := fan.setMode(fanReq{Mode: "manual", Gear: iPtr(3)}); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		ledCalls    []bool
+		diagPaused  bool
+		diagResumed int
+		pdnBackHit  bool
+	)
+	svc := NewSleepService(m, nil, nil, nil)
+	svc.sysRoot, svc.procRoot, svc.stateFile = sys, proc, state
+	svc.isLinux = func() bool { return true }
+	svc.sleepFn = func(time.Duration) {}
+	svc.fan = fan
+	svc.phoneLED = func(on bool) { ledCalls = append(ledCalls, on) }
+	svc.phoneLEDEnabled = func() bool { return true }
+	svc.diagPause = func() int { diagPaused = true; return 10001 }
+	svc.diagResume = func(p int) { diagResumed = p }
+	svc.onPDNBack = func() { pdnBackHit = true }
+
+	svc.runS3Cycle(sleepLevelS3Fast, 0, "ui")
+
+	sh.mu.Lock()
+	cmds := append([]string(nil), sh.cmds...)
+	sh.mu.Unlock()
+	joined := strings.Join(cmds, "\n")
+
+	idxFan0 := strings.Index(joined, "/lib/fan_speed set 0")
+	idxCFUN4 := strings.Index(joined, "AT+CFUN=4")
+	idxFan3Last := strings.LastIndex(joined, "/lib/fan_speed set 3")
+	if idxFan0 < 0 || idxCFUN4 < 0 || idxFan0 > idxCFUN4 {
+		t.Fatalf("esperava /lib/fan_speed set 0 antes de AT+CFUN=4, cmds:\n%s", joined)
+	}
+	if idxFan3Last < idxFan0 {
+		t.Fatalf("esperava restaurar /lib/fan_speed set 3 ao acordar, cmds:\n%s", joined)
+	}
+	if !diagPaused || diagResumed != 10001 {
+		t.Fatalf("esperava pausar e retomar diag-stream na porta 10001 (paused=%v resumed=%d)", diagPaused, diagResumed)
+	}
+	if !pdnBackHit {
+		t.Fatal("esperava chamar onPDNBack (CLAT reconcile) ao acordar")
+	}
+	if len(ledCalls) != 2 || ledCalls[0] != false || ledCalls[1] != true {
+		t.Fatalf("esperava phoneLED [false, true], obtido %v", ledCalls)
+	}
+	if svc.IsSleepingOrTransitioning() || svc.InS3() {
+		t.Fatal("esperava flags de sleep limpas após acordar")
+	}
+}
