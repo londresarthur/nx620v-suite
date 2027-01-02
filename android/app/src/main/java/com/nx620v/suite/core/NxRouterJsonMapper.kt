@@ -40,6 +40,8 @@ import com.nx620v.suite.data.EstimatedTower
 import com.nx620v.suite.data.EthPortInfo
 import com.nx620v.suite.data.FanStatus
 import com.nx620v.suite.data.HardwareOverview
+import com.nx620v.suite.data.SleepDiagStatusInfo
+import com.nx620v.suite.data.SleepDiagStepInfo
 import com.nx620v.suite.data.LanClientInfo
 import com.nx620v.suite.data.LedInfo
 import com.nx620v.suite.data.LockState
@@ -629,6 +631,47 @@ object NxRouterJsonMapper {
             lanWiredCount = o.obj("lan_client_counts").intNull("wired") ?: 0,
             lanWifiCount = o.obj("lan_client_counts").intNull("wifi") ?: 0,
             sleep = parseSleepStatus(o.obj("sleep")),
+            sleepDiag = parseSleepDiagStatus(o.obj("sleep_diag")),
+        )
+    }
+
+    fun parseSleepDiagStatus(o: JsonObject?): SleepDiagStatusInfo {
+        if (o == null) return SleepDiagStatusInfo()
+        val steps = o.arr("steps").map { s ->
+            SleepDiagStepInfo(
+                level = s.strOr("level"),
+                label = s.strOr("label"),
+                status = s.strOr("status", "pending"),
+                durationSec = s.dblNull("duration_sec") ?: 0.0,
+                wakeReason = s.strOr("wake_reason"),
+                wakeDetail = s.strOr("wake_detail"),
+                spuriousWakes = s.intNull("spurious_wakes") ?: 0,
+                wifiSec = s.dblNull("wifi_sec") ?: 0.0,
+                pdnSec = s.dblNull("pdn_sec") ?: 0.0,
+                pdnOk = s.boolNull("pdn_ok") ?: false,
+                ipv6Ok = s.boolNull("ipv6_ok") ?: false,
+                ipv4Ok = s.boolNull("ipv4_ok") ?: false,
+                nativeIpv4Ok = s.boolNull("native_ipv4_ok") ?: false,
+                nativeIpv4Sec = s.dblNull("native_ipv4_sec") ?: 0.0,
+                spmDelta = s.intNull("spm_delta") ?: 0,
+                note = s.strOr("note"),
+            )
+        }
+        return SleepDiagStatusInfo(
+            running = o.boolNull("running") ?: false,
+            phase = o.strOr("phase", "idle"),
+            currentStep = o.strOr("current_step"),
+            stepIndex = o.intNull("step_index") ?: 0,
+            totalSteps = o.intNull("total_steps") ?: 0,
+            includeS3Max = o.boolNull("include_s3_max") ?: true,
+            startedAt = o.longNull("started_at") ?: 0L,
+            finishedAt = o.longNull("finished_at") ?: 0L,
+            hasReport = o.boolNull("has_report") ?: false,
+            reportBytes = o.intNull("report_bytes") ?: 0,
+            rtcSupported = o.boolNull("rtc_supported") ?: false,
+            s3Supported = o.boolNull("s3_supported") ?: false,
+            steps = steps,
+            error = o.strOr("error"),
         )
     }
 
@@ -641,6 +684,8 @@ object NxRouterJsonMapper {
                 levelLabel = lastObj.strOr("level_label"),
                 durationSec = lastObj.dblNull("duration_sec") ?: 0.0,
                 wakeReason = lastObj.strOr("wake_reason"),
+                wakeDetail = lastObj.strOr("wake_detail"),
+                spuriousWakes = lastObj.intNull("spurious_wakes") ?: 0,
                 wifiSec = lastObj.dblNull("wifi_sec") ?: 0.0,
                 pdnSec = lastObj.dblNull("pdn_sec") ?: 0.0,
                 pdnOk = lastObj.boolNull("pdn_ok") ?: true,

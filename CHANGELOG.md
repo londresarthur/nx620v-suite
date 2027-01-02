@@ -4,6 +4,24 @@ Registro de todas as alterações relevantes do projeto **nx620v-suite**, organi
 
 ---
 
+## v2.3.2 (2027-01-02) — Suspensão S3 Universal (5G SA/NSA, 4G e 3G), Diagnóstico de Suspensão (.md Sanitizado) e Correção de Contraste UL CA
+
+### Suspensão Profunda S3 Universal (`nx-router/`)
+- **Fim do despertar instantâneo no Nível 3 (`s3_max`) e da demora/travamento do PDN (`sleep.go`, `clat.go`, `server.go`):**
+  - Substitui o envio cru de `AT+CFUN=0` (que disparava `RG500L CFUN 01 !` 5 s depois no daemon `mobile`, acordando o S3 via `R12_CCIF0_EVENT`) pela API oficial `mobile_cli set_mode 1` / `set_mode 0` (com fallback seguro para `AT+CFUN=4` se indisponível, e proteção para nunca chamar `set_mode 0` quando o modem já está em `+CFUN: 1`).
+  - Executa desconexão limpa do PDN em 3 fases sem corrida: `clat.PrepareForSleep()` (desmonta `clat0` e rotas backup IPv6 `metric 256`) → aguarda fim de `connecting` se houver → `mobile_cli set_data_switch 0` até `disconnected` (antes de mexer no Wi-Fi, evitando corrida com `radvd`/`npd6`/`cos`) → derruba Wi-Fi em ordem segura (`MBSS` antes de `ra0`/`rai0`) → desliga o rádio celular (`set_mode 1` ou `AT+CFUN=4`) → entra em S3.
+  - Desativa temporariamente `11201000.usb/power/wakeup` durante o S3, sempre limpa `/sys/class/rtc/rtc0/wakealarm` mesmo com timer desligado e introduz **loop de guarda contra despertares espúrios** (`R12_CCIF0_EVENT`, `ccci_fsd`, `DPMAIF`, `EBUSY`) com parser de `dmesg` ancorado no timestamp pré-S3 (`readLastDmesgTS`).
+  - Recuperação paralela ao acordar: modem + PDN (`waitPDNReady` com folga pós-`AT+CFUN=1` para 3G/WCDMA e auto-cutucão de `set_data_switch 1` aos +15 s) correm em runner independente enquanto o Wi-Fi sobe (`ra0`/`rai0` antes de MBSS). Validado em hardware real em **5G SA**, **5G NSA**, **4G Only** e **3G Only** com 0 despertares espúrios.
+
+### Diagnóstico de Suspensão (`nx-router/`, `web/`, `android/`)
+- **Bateria automática sem interferência (`sleep_diag.go`, `routes.go`, `SleepPowerCard.tsx`, `HardwareScreen.kt`):** botão **Diagnóstico** no card **Suspensão & Economia** (paridade 1:1 Web & Android) executa via Timer RTC `Eco Conectado (10 s)` → `S3 Rápido (20 s)` → `S3 Máximo (20 s)` (opcional para quem usa PIN no SIM), com zero polling extra durante o S3.
+- **Relatório `.md` estritamente sanitizado (`/tmp/nx_sleep_diag_last.md`):** coleta ambiente inicial, IRQs/dispositivos de wakeup, `wakeup_sources`, deltas de `/proc/interrupts` e `spm_sleep_count`, tempos por fase e recortes filtrados de `dmesg`/`logread`, removendo automaticamente IPs sensíveis, IPv6 globais, MACs/BSSIDs, IMEI/IMSI/ICCID, CellID/TAC/LAC, URLs, PINs e tokens; oferece **Baixar .md** e **Copiar .md** (com fallback `<textarea>` em HTTP LAN).
+
+### Interface & Acessibilidade (`web/`, `android/`)
+- **Correção de contraste da badge UL CA e paleta semântica (`OverviewPage.tsx`, `m3Theme.ts`, `OverviewScreen.kt`, `HardwareScreen.kt`):** substitui o fundo verde claro com texto branco fixo na badge **UL CA** ativa (ilegível no tema escuro) pelo par tonal Material 3 `successContainer` / `onSuccessContainer` com borda `success` (WCAG AAA nos temas claro e escuro) e define `contrastText` explícito de alto contraste para todas as cores semânticas da Web.
+
+---
+
 ## v2.3.1 (2027-01-02) — Hotfix de Suspensão S3 (Desligamento da Ventoinha, Guarda 160 MHz, Diag Stream, LED Telefone e CLAT)
 
 ### Suspensão & Economia de Energia (`nx-router/`, `web/`, `android/`, `telegram/`)

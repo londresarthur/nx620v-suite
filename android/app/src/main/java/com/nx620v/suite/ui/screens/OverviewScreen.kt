@@ -306,8 +306,11 @@ fun OverviewScreen(
                     }
                     Surface(
                         shape = RoundedCornerShape(999.dp),
-                        color = if (ca.isUlca) sem.success else Color.Transparent,
-                        border = if (ca.isUlca) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
+                        color = if (ca.isUlca) sem.successContainer else Color.Transparent,
+                        border = BorderStroke(
+                            1.dp,
+                            if (ca.isUlca) sem.success else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+                        ),
                     ) {
                         Text(
                             text = ulcaLabel,
@@ -315,9 +318,9 @@ fun OverviewScreen(
                             fontWeight = FontWeight.Bold,
                             fontFamily = FontFamily.Monospace,
                             color = if (ca.isUlca) {
-                                Color.White
+                                sem.onSuccessContainer
                             } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f)
+                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
                             },
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                         )

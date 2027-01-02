@@ -980,6 +980,8 @@ export interface SleepRecord {
   woke_at: number;
   duration_sec: number;
   wake_reason: string;
+  wake_detail?: string;
+  spurious_wakes?: number;
   wifi_sec: number;
   pdn_sec: number;
   pdn_ok: boolean;
@@ -1000,6 +1002,42 @@ export interface SleepStatus {
   remaining_sec?: number;
   max_timer_days?: number;
   last_sleep?: SleepRecord | null;
+}
+
+export interface SleepDiagStep {
+  level: SleepLevelId | string;
+  label: string;
+  status: 'pending' | 'running' | 'ok' | 'warn' | 'fail' | 'skipped' | string;
+  duration_sec: number;
+  wake_reason?: string;
+  wake_detail?: string;
+  spurious_wakes?: number;
+  wifi_sec: number;
+  pdn_sec: number;
+  pdn_ok: boolean;
+  ipv6_ok?: boolean;
+  ipv4_ok?: boolean;
+  native_ipv4_ok?: boolean;
+  native_ipv4_sec?: number;
+  spm_delta?: number;
+  note?: string;
+}
+
+export interface SleepDiagStatus {
+  running: boolean;
+  phase: 'idle' | 'running' | 'done' | 'error' | string;
+  current_step?: string;
+  step_index?: number;
+  total_steps?: number;
+  include_s3_max?: boolean;
+  started_at?: number;
+  finished_at?: number;
+  has_report: boolean;
+  report_bytes?: number;
+  rtc_supported: boolean;
+  s3_supported: boolean;
+  steps?: SleepDiagStep[];
+  error?: string;
 }
 
 export interface QuickDiagCheck {

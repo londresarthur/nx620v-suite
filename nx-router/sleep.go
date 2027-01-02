@@ -24,31 +24,52 @@ const (
 	sleepMinTimerSec = 10
 	sleepMaxTimerSec = 90 * 86400 // 90 dias (validado no mt6330-rtc)
 	sleepWPSIRQ      = 134
+
+	sleepMaxShortSpurious = 8
+	sleepMaxTotalSpurious = 60
+	sleepShortSpuriousSec = 10.0
 )
+
+// SleepPhases guarda duracoes internas em RAM (zero overhead durante o S3) para diagnostico fino.
+type SleepPhases struct {
+	WifiDownSec     float64  `json:"wifi_down_sec"`
+	ModemOffSec     float64  `json:"modem_off_sec"`
+	UsedSetMode     bool     `json:"used_set_mode"`
+	S3Attempts      int      `json:"s3_attempts"`
+	ModemOnSec      float64  `json:"modem_on_sec"`
+	WifiUpSec       float64  `json:"wifi_up_sec"`
+	SpuriousDetails []string `json:"spurious_details,omitempty"`
+}
 
 // SleepRecord guarda o resumo do ultimo ciclo de suspensao em memoria (sem variacao termica).
 type SleepRecord struct {
-	Level       string  `json:"level"`
-	LevelLabel  string  `json:"level_label"`
-	StartedAt   int64   `json:"started_at"`
-	WokeAt      int64   `json:"woke_at"`
-	DurationSec float64 `json:"duration_sec"`
-	WakeReason  string  `json:"wake_reason"` // wps, rtc, timer, telegram, sms, manual, modem, unknown
-	WifiSec     float64 `json:"wifi_sec"`
-	PdnSec      float64 `json:"pdn_sec"`
-	PdnOK       bool    `json:"pdn_ok"`
-	Error       string  `json:"error,omitempty"`
+	Level         string       `json:"level"`
+	LevelLabel    string       `json:"level_label"`
+	StartedAt     int64        `json:"started_at"`
+	WokeAt        int64        `json:"woke_at"`
+	DurationSec   float64      `json:"duration_sec"`
+	WakeReason    string       `json:"wake_reason"` // wps, rtc, timer, telegram, sms, manual, modem, button, busy, error, unknown
+	WakeDetail    string       `json:"wake_detail,omitempty"`
+	SpuriousWakes int          `json:"spurious_wakes,omitempty"`
+	WifiSec       float64      `json:"wifi_sec"`
+	PdnSec        float64      `json:"pdn_sec"`
+	PdnOK         bool         `json:"pdn_ok"`
+	Error         string       `json:"error,omitempty"`
+	Phases        *SleepPhases `json:"phases,omitempty"`
 }
 
 // sleepVolatileState e gravado em /tmp/nx_sleep_state.json (RAM) para auto-recuperacao
 // caso o processo nx-router reinicie no meio de uma suspensao sem reboot do roteador.
 type sleepVolatileState struct {
-	Level     string   `json:"level"`
-	SavedWifi []string `json:"saved_wifi"`
-	SavedGov  string   `json:"saved_gov,omitempty"`
-	DiagPort  int      `json:"diag_port,omitempty"`
-	StartedAt int64    `json:"started_at"`
-	TimerSec  int      `json:"timer_sec"`
+	Level           string   `json:"level"`
+	SavedWifi       []string `json:"saved_wifi"`
+	SavedGov        string   `json:"saved_gov,omitempty"`
+	SavedDataSwitch *bool    `json:"saved_data_switch,omitempty"`
+	SavedUSBWake    string   `json:"saved_usb_wake,omitempty"`
+	UsedSetMode     bool     `json:"used_set_mode,omitempty"`
+	DiagPort        int      `json:"diag_port,omitempty"`
+	StartedAt       int64    `json:"started_at"`
+	TimerSec        int      `json:"timer_sec"`
 }
 
 type sleepFanController interface {
@@ -57,10 +78,11 @@ type sleepFanController interface {
 }
 
 type SleepService struct {
-	modem *Modem
-	sh    Runner
-	vw    interface{ HoldNetwork() func() }
-	fan   sleepFanController
+	modem   *Modem
+	sh      Runner
+	modemSh Runner // runner independente opcional para restaurar modem em paralelo com ifconfig up
+	vw      interface{ HoldNetwork() func() }
+	fan     sleepFanController
 
 	sysRoot         string
 	procRoot        string
@@ -74,6 +96,7 @@ type SleepService struct {
 	phoneLEDEnabled func() bool
 	diagPause       func() int
 	diagResume      func(int)
+	onPreS3         func()
 	onPDNBack       func()
 	onChange        func()
 	onWake          func(SleepRecord)
@@ -112,6 +135,13 @@ func NewSleepService(m *Modem, vw interface{ HoldNetwork() func() }, smsInbox fu
 	}
 }
 
+func (s *SleepService) modemRunner() Runner {
+	if s.modemSh != nil {
+		return s.modemSh
+	}
+	return s.sh
+}
+
 func sleepLevelLabel(level string) string {
 	switch level {
 	case sleepLevelEco:
@@ -145,14 +175,37 @@ func (s *SleepService) rtcSupported() bool {
 	return e1 == nil && e2 == nil
 }
 
+// detectWPSIRQ descobre o numero da IRQ do botao fisico WPS em /proc/interrupts (padrao 134).
+func (s *SleepService) detectWPSIRQ() int {
+	raw := readTrimFile(filepath.Join(s.procRoot, "interrupts"))
+	for _, ln := range strings.Split(raw, "\n") {
+		if !strings.Contains(ln, "WPS_KEY") {
+			continue
+		}
+		f := strings.Fields(ln)
+		if len(f) == 0 || !strings.HasSuffix(f[0], ":") {
+			continue
+		}
+		if n, err := strconv.Atoi(strings.TrimSuffix(f[0], ":")); err == nil && n > 0 {
+			return n
+		}
+	}
+	return sleepWPSIRQ
+}
+
 func (s *SleepService) wpsWakeSysfsEnabled() bool {
-	p := filepath.Join(s.sysRoot, "kernel", "irq", strconv.Itoa(sleepWPSIRQ), "wakeup")
+	irq := s.detectWPSIRQ()
+	p := filepath.Join(s.sysRoot, "kernel", "irq", strconv.Itoa(irq), "wakeup")
 	return readTrimFile(p) == "enabled"
 }
 
 func (s *SleepService) kernelMatchesWPSModule() bool {
 	ver := readTrimFile(filepath.Join(s.procRoot, "version"))
 	if !strings.Contains(ver, "4.19.205") {
+		return false
+	}
+	// Confirma que a IRQ 134 realmente pertence ao WPS_KEY quando /sys/kernel/irq/134/actions existe.
+	if act := readTrimFile(filepath.Join(s.sysRoot, "kernel", "irq", strconv.Itoa(sleepWPSIRQ), "actions")); act != "" && !strings.Contains(act, "WPS_KEY") {
 		return false
 	}
 	return true
@@ -176,7 +229,7 @@ func (s *SleepService) EnsureWPSWake() (bool, string) {
 		return false, "S3 não suportado neste host"
 	}
 	if !s.kernelMatchesWPSModule() {
-		msg := "Kernel diferente de 4.19.205 — módulo wps_wake.ko não aplicado por segurança"
+		msg := "Kernel ou mapeamento da IRQ WPS diferente do esperado — módulo wps_wake.ko não aplicado por segurança"
 		s.stateMu.Lock()
 		s.wpsWakeReady = false
 		s.wpsError = msg
@@ -229,7 +282,7 @@ func (s *SleepService) EnsureWPSWake() (bool, string) {
 }
 
 // RecoverOnStartup garante que, se o nx-router reiniciar no meio de uma suspensao,
-// o roteador volte 100% operacional (Wi-Fi, LEDs, CPU governor, autosleep e AT+CFUN=1).
+// o roteador volte 100% operacional (Wi-Fi, LEDs, ventoinha, USB wakeup, CPU governor, autosleep e modem online).
 // Em boot limpo, limpa qualquer wakealarm pendente e pre-carrega o wps_wake.ko em RAM.
 func (s *SleepService) RecoverOnStartup() {
 	if !s.isLinux() {
@@ -280,6 +333,26 @@ func (s *SleepService) InS3() bool {
 	return (s.sleeping || s.transitioning) && isS3Level(s.activeLevel)
 }
 
+func (s *SleepService) usbWakeupPath() string {
+	return filepath.Join(s.sysRoot, "devices", "platform", "11201000.usb", "power", "wakeup")
+}
+
+func (s *SleepService) disableUSBWakeup() string {
+	p := s.usbWakeupPath()
+	prev := readTrimFile(p)
+	if prev == "enabled" {
+		_ = os.WriteFile(p, []byte("disabled\n"), 0o644)
+	}
+	return prev
+}
+
+func (s *SleepService) restoreUSBWakeup(prev string) {
+	if prev != "enabled" {
+		return
+	}
+	_ = os.WriteFile(s.usbWakeupPath(), []byte("enabled\n"), 0o644)
+}
+
 func (s *SleepService) restoreAfterInterrupted(st *sleepVolatileState) {
 	if s.s3Supported() {
 		_ = os.WriteFile(filepath.Join(s.sysRoot, "power", "autosleep"), []byte("mem\n"), 0o644)
@@ -287,6 +360,7 @@ func (s *SleepService) restoreAfterInterrupted(st *sleepVolatileState) {
 	if s.rtcSupported() {
 		_ = os.WriteFile(filepath.Join(s.sysRoot, "class", "rtc", "rtc0", "wakealarm"), []byte("0\n"), 0o644)
 	}
+	s.restoreUSBWakeup(st.SavedUSBWake)
 	_ = os.WriteFile(filepath.Join(s.procRoot, "tp_led_switch"), []byte("1\n"), 0o644)
 	if s.phoneLED != nil && s.phoneLEDEnabled != nil && s.phoneLEDEnabled() {
 		s.phoneLED(true)
@@ -303,7 +377,11 @@ func (s *SleepService) restoreAfterInterrupted(st *sleepVolatileState) {
 		s.setWifiIfacesUp(st.SavedWifi)
 	}
 	if isS3Level(st.Level) {
-		s.restoreModemCFUN1()
+		wantData := true
+		if st.SavedDataSwitch != nil {
+			wantData = *st.SavedDataSwitch
+		}
+		s.restoreModemAfterS3(st.Level, st.UsedSetMode, wantData)
 		if st.DiagPort > 0 && s.diagResume != nil {
 			s.diagResume(st.DiagPort)
 		}
@@ -356,29 +434,29 @@ func (s *SleepService) Status() M {
 		"max_timer_days": sleepMaxTimerSec / 86400,
 		"levels": []M{
 			{
-				"id":          sleepLevelEco,
-				"label":       "Nível 1 · Eco Conectado",
-				"pdn_est_sec": 0,
+				"id":           sleepLevelEco,
+				"label":        "Nível 1 · Eco Conectado",
+				"pdn_est_sec":  0,
 				"wifi_est_sec": 9,
-				"is_s3":       false,
-				"wake_modes":  []string{"wps", "telegram", "sms", "manual", "timer"},
+				"is_s3":        false,
+				"wake_modes":   []string{"wps", "telegram", "sms", "manual", "timer"},
 			},
 			{
-				"id":          sleepLevelS3Fast,
-				"label":       "Nível 2 · S3 Rápido (CFUN=4)",
-				"pdn_est_sec": 16,
+				"id":           sleepLevelS3Fast,
+				"label":        "Nível 2 · S3 Rápido (CFUN=4)",
+				"pdn_est_sec":  16,
 				"wifi_est_sec": 9,
-				"is_s3":       true,
-				"recommended": true,
-				"wake_modes":  []string{"wps", "rtc"},
+				"is_s3":        true,
+				"recommended":  true,
+				"wake_modes":   []string{"wps", "rtc"},
 			},
 			{
-				"id":          sleepLevelS3Max,
-				"label":       "Nível 3 · S3 Máximo (CFUN=0)",
-				"pdn_est_sec": 19,
+				"id":           sleepLevelS3Max,
+				"label":        "Nível 3 · S3 Máximo (CFUN=0)",
+				"pdn_est_sec":  19,
 				"wifi_est_sec": 9,
-				"is_s3":       true,
-				"wake_modes":  []string{"wps", "rtc"},
+				"is_s3":        true,
+				"wake_modes":   []string{"wps", "rtc"},
 			},
 		},
 	}
@@ -487,14 +565,48 @@ func (s *SleepService) detectActiveWifiIfaces() []string {
 	return up
 }
 
+func isMainWifiIface(name string) bool {
+	return name == "ra0" || name == "rai0"
+}
+
+// wifiDownOrder desce MBSS/clientes secundarios primeiro e radios principais (ra0/rai0) por ultimo.
+func wifiDownOrder(ifaces []string) []string {
+	var sec, main []string
+	for _, n := range ifaces {
+		if isMainWifiIface(n) {
+			main = append(main, n)
+		} else {
+			sec = append(sec, n)
+		}
+	}
+	slices.Sort(sec)
+	slices.Sort(main)
+	return append(sec, main...)
+}
+
+// wifiUpOrder sobe radios principais (ra0/rai0) primeiro e MBSS/clientes secundarios depois.
+func wifiUpOrder(ifaces []string) []string {
+	var main, sec []string
+	for _, n := range ifaces {
+		if isMainWifiIface(n) {
+			main = append(main, n)
+		} else {
+			sec = append(sec, n)
+		}
+	}
+	slices.Sort(main)
+	slices.Sort(sec)
+	return append(main, sec...)
+}
+
 func (s *SleepService) setWifiIfacesDown(ifaces []string) {
-	for _, iface := range ifaces {
+	for _, iface := range wifiDownOrder(ifaces) {
 		_, _ = s.sh.Run("ifconfig "+shQuote(iface)+" down >/dev/null 2>&1", 10*time.Second)
 	}
 }
 
 func (s *SleepService) setWifiIfacesUp(ifaces []string) {
-	for _, iface := range ifaces {
+	for _, iface := range wifiUpOrder(ifaces) {
 		_, _ = s.sh.Run("ifconfig "+shQuote(iface)+" up >/dev/null 2>&1", 20*time.Second)
 	}
 }
@@ -518,7 +630,7 @@ func (s *SleepService) readWPSIRQCount() (int64, bool) {
 	if raw == "" {
 		return 0, false
 	}
-	prefix := strconv.Itoa(sleepWPSIRQ) + ":"
+	prefix := strconv.Itoa(s.detectWPSIRQ()) + ":"
 	for _, ln := range strings.Split(raw, "\n") {
 		f := strings.Fields(ln)
 		if len(f) < 2 || f[0] != prefix {
@@ -535,6 +647,31 @@ func (s *SleepService) readWPSIRQCount() (int64, bool) {
 		return sum, true
 	}
 	return 0, false
+}
+
+func (s *SleepService) readLastDmesgTS() float64 {
+	out, err := s.sh.Run(`dmesg | tail -n 5`, 5*time.Second)
+	if err != nil {
+		return 0
+	}
+	var last float64
+	for _, ln := range strings.Split(out, "\n") {
+		if m := reDmesgTS.FindStringSubmatch(strings.TrimSpace(ln)); len(m) == 2 {
+			if ts, err := strconv.ParseFloat(m[1], 64); err == nil && ts > last {
+				last = ts
+			}
+		}
+	}
+	return last
+}
+
+func (s *SleepService) readRTCEpoch() (int64, bool) {
+	raw := readTrimFile(filepath.Join(s.sysRoot, "class", "rtc", "rtc0", "since_epoch"))
+	if raw == "" {
+		return 0, false
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	return v, err == nil
 }
 
 func (s *SleepService) writeVolatileState(st sleepVolatileState) {
@@ -745,21 +882,150 @@ func (s *SleepService) Wake(reason string) (M, error) {
 	return M{"ok": true, "last_sleep": rec}, nil
 }
 
-func (s *SleepService) restoreModemCFUN1() {
+// --- Controle limpo do modem via mobile_cli (sem brigar com a FSM do daemon mobile) ---
+
+var reCFUNVal = regexp.MustCompile(`\+CFUN:\s*(\d+)`)
+
+func (s *SleepService) readDataSwitch(r Runner) bool {
+	out, err := r.Run("/usr/sbin/mobile_cli get_data_switch 2>&1", 6*time.Second)
+	if err != nil {
+		return true
+	}
+	if strings.Contains(out, "is 0") {
+		return false
+	}
+	return true
+}
+
+func (s *SleepService) readCFUN(r Runner) int {
+	out, err := r.Run("/usr/sbin/mobile_cli send_at_cmd 'AT+CFUN?' 2>&1", 8*time.Second)
+	if err != nil {
+		return -1
+	}
+	if m := reCFUNVal.FindStringSubmatch(out); len(m) == 2 {
+		if v, err := strconv.Atoi(m[1]); err == nil {
+			return v
+		}
+	}
+	return -1
+}
+
+func (s *SleepService) waitMobileDisconnected(r Runner, maxWait time.Duration) bool {
+	deadline := s.now().Add(maxWait)
+	for s.now().Before(deadline) {
+		out, err := r.Run("/usr/sbin/mobile_cli get_conn_stat 2>&1", 5*time.Second)
+		if err == nil && strings.Contains(strings.ToLower(out), "disconnected") {
+			return true
+		}
+		s.sleepFn(500 * time.Millisecond)
+	}
+	return false
+}
+
+// disconnectDataForS3 desliga o data_switch e aguarda ap=disconnected ANTES de mexer no Wi-Fi,
+// evitando corrida com radvd/npd6/cos ao derrubar rai0/ra0 (que podia travar o mobile em "disconnecting").
+// Se o mobile ainda estiver no meio de um handshake "connecting" (ex.: ciclo consecutivo rapido),
+// aguarda concluir antes de enviar set_data_switch 0 para nao gerar IPs duplicados em ccmni1/ccmni2.
+func (s *SleepService) disconnectDataForS3(savedDataSwitch bool) {
+	if !savedDataSwitch {
+		return
+	}
+	r := s.sh
+	settleDeadline := s.now().Add(8 * time.Second)
+	for s.now().Before(settleDeadline) {
+		cs, err := r.Run("/usr/sbin/mobile_cli get_conn_stat 2>&1", 5*time.Second)
+		if err != nil || !strings.Contains(strings.ToLower(cs), "connecting") || strings.Contains(strings.ToLower(cs), "disconnecting") {
+			break
+		}
+		s.sleepFn(500 * time.Millisecond)
+	}
+	_, _ = r.Run("/usr/sbin/mobile_cli set_data_switch 0 2>&1", 8*time.Second)
+	if !s.waitMobileDisconnected(r, 12*time.Second) {
+		log.Print("sleep: aviso — mobile ainda nao reportou disconnected apos set_data_switch 0")
+	}
+}
+
+// powerOffRadioForS3 desliga o radio celular (ja com PDN desconectado e Wi-Fi derrubado):
+//   - s3_fast: AT+CFUN=4
+//   - s3_max:  mobile_cli set_mode 1 (API oficial -> CFUN=0 sem disparar "RG500L CFUN 01 !")
+// Retorna usedSetMode=true se mobile_cli set_mode 1 foi usado com sucesso.
+func (s *SleepService) powerOffRadioForS3(level string) bool {
+	r := s.sh
+	if level == sleepLevelS3Max {
+		out, err := r.Run("/usr/sbin/mobile_cli set_mode 1 2>&1", 12*time.Second)
+		if err == nil && !strings.Contains(strings.ToLower(out), "not valid") {
+			cf := s.readCFUN(r)
+			if cf == 0 || cf == -1 {
+				return true
+			}
+			log.Printf("sleep: set_mode 1 retornou mas CFUN=%d — aplicando fallback seguro CFUN=4", cf)
+		} else {
+			log.Printf("sleep: set_mode 1 indisponivel (%v / %s) — aplicando fallback seguro CFUN=4", err, strings.TrimSpace(out))
+		}
+		// Fallback seguro: nunca envia AT+CFUN=0 cru enquanto o mobile acha que esta online (dispararia RG500L CFUN 01 em 5s).
+	}
+
+	_, _ = s.modem.AT("AT+CFUN=4", 10*time.Second, false)
+	return false
+}
+
+// suspendModemForS3 combina desconexao de dados e desligamento do radio (usado no retry de despertar espurio).
+func (s *SleepService) suspendModemForS3(level string, savedDataSwitch bool) bool {
+	s.disconnectDataForS3(savedDataSwitch)
+	return s.powerOffRadioForS3(level)
+}
+
+func (s *SleepService) restoreModemCFUN1(r Runner) {
 	for attempt := 0; attempt < 4; attempt++ {
-		if _, err := s.modem.AT("AT+CFUN=1", 10*time.Second, false); err == nil {
+		if _, err := r.Run("/usr/sbin/mobile_cli send_at_cmd 'AT+CFUN=1' 2>&1", 10*time.Second); err == nil {
 			return
 		}
 		s.sleepFn(2 * time.Second)
 	}
 }
 
-func (s *SleepService) waitPDNReady(since time.Time, maxWait time.Duration) (float64, bool) {
+// restoreModemAfterS3 restaura o radio e reativa os dados em sincronia com o daemon mobile.
+// Nunca chama set_mode 0 quando o modem ja esta em +CFUN: 1 (no firmware NX620v isso derruba o PDN sem avisar a FSM).
+func (s *SleepService) restoreModemAfterS3(level string, usedSetMode bool, savedDataSwitch bool) {
+	r := s.modemRunner()
+	if level == sleepLevelS3Max && usedSetMode {
+		cf := s.readCFUN(r)
+		if cf != 1 {
+			_, _ = r.Run("/usr/sbin/mobile_cli set_mode 0 2>&1", 20*time.Second)
+		}
+		// Confirma que CFUN voltou para 1; se ainda nao estiver, forca AT+CFUN=1.
+		if cf2 := s.readCFUN(r); cf2 != 1 && cf2 != -1 {
+			s.restoreModemCFUN1(r)
+		}
+		if savedDataSwitch {
+			_, _ = r.Run("/usr/sbin/mobile_cli set_data_switch 1 2>&1", 8*time.Second)
+		}
+		return
+	}
+
+	s.restoreModemCFUN1(r)
+	if savedDataSwitch {
+		// Breve folga apos AT+CFUN=1 para o baseband (especialmente 3G/WCDMA) religar RF antes do dial.
+		s.sleepFn(1500 * time.Millisecond)
+		_, _ = r.Run("/usr/sbin/mobile_cli set_data_switch 1 2>&1", 8*time.Second)
+	}
+}
+
+func (s *SleepService) waitPDNReady(r Runner, since time.Time, maxWait time.Duration, savedDataSwitch bool) (float64, bool) {
 	deadline := s.now().Add(maxWait)
+	nudged := false
 	for s.now().Before(deadline) {
-		out, err := s.sh.Run("(ping -c 1 -W 1 1.1.1.1 >/dev/null 2>&1 || ping6 -c 1 -W 1 2606:4700:4700::1111 >/dev/null 2>&1) && echo OK", 5*time.Second)
+		out, err := r.Run("(ping -c 1 -W 1 1.1.1.1 >/dev/null 2>&1 || ping6 -c 1 -W 1 2606:4700:4700::1111 >/dev/null 2>&1) && echo OK", 5*time.Second)
 		if err == nil && strings.Contains(out, "OK") {
 			return roundN(s.now().Sub(since).Seconds(), 1), true
+		}
+		// Auto-cura: se passou 15s e o mobile ainda reporta disconnected com data_switch desejado, re-cutuca set_data_switch 1 uma vez.
+		if savedDataSwitch && !nudged && s.now().Sub(since) >= 15*time.Second {
+			nudged = true
+			if cs, err := r.Run("/usr/sbin/mobile_cli get_conn_stat 2>&1", 5*time.Second); err == nil && strings.Contains(strings.ToLower(cs), "disconnected") {
+				log.Print("sleep: PDN ainda disconnected aos +15s — reenviando mobile_cli set_data_switch 1")
+				_, _ = r.Run("/usr/sbin/mobile_cli set_data_switch 1 2>&1", 8*time.Second)
+			}
 		}
 		s.sleepFn(1 * time.Second)
 	}
@@ -767,18 +1033,53 @@ func (s *SleepService) waitPDNReady(since time.Time, maxWait time.Duration) (flo
 }
 
 var (
+	reDmesgTS      = regexp.MustCompile(`^\[\s*([0-9]+(?:\.[0-9]+)?)\]`)
 	reSPMSuspended = regexp.MustCompile(`Suspended for ([0-9]+(?:\.[0-9]+)?) seconds`)
 	reResumeIRQ    = regexp.MustCompile(`Resume caused by IRQ (\d+)`)
+	reSystemIRQ    = regexp.MustCompile(`pm_system_irq_wakeup:\s*(\d+)\s+triggered\s+(\S+)`)
+	reSPMWakeBy    = regexp.MustCompile(`suspend wake up by\s+([A-Za-z0-9_]+)`)
 )
 
-func (s *SleepService) parseWakeDmesg() (reason string, spmSec float64) {
-	out, err := s.sh.Run(`dmesg | grep -E "Suspended for|Resume caused by IRQ|suspend wake up by" | tail -n 10`, 5*time.Second)
+func (s *SleepService) classifyWakeIRQ(irqStr string) string {
+	wpsStr := strconv.Itoa(s.detectWPSIRQ())
+	switch irqStr {
+	case wpsStr, strconv.Itoa(sleepWPSIRQ):
+		return "wps"
+	case "343":
+		return "rtc"
+	case "133", "384", "385":
+		return "button"
+	case "43", "45", "46":
+		return "modem"
+	default:
+		return "irq_" + irqStr
+	}
+}
+
+// parseWakeDmesgSince le apenas linhas novas do dmesg com timestamp > preDmesgTS
+// (e interrompe ao cruzar "suspend entry"), evitando contaminar o diagnostico com
+// registros antigos de suspensoes anteriores (mesmo quando /proc/uptime diverge do relogio do dmesg).
+func (s *SleepService) parseWakeDmesgSince(preDmesgTS float64) (reason string, detail string, spmSec float64) {
+	out, err := s.sh.Run(`dmesg | grep -E "suspend entry|Suspended for|Resume caused by IRQ|pm_system_irq_wakeup|suspend wake up by|Abort|abort|Wakeup pending|Failed to suspend" | tail -n 25`, 5*time.Second)
 	if err != nil {
-		return "unknown", 0
+		return "unknown", "", 0
 	}
 	lines := strings.Split(out, "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
-		ln := lines[i]
+		ln := strings.TrimSpace(lines[i])
+		if ln == "" {
+			continue
+		}
+		if preDmesgTS > 0 {
+			if tm := reDmesgTS.FindStringSubmatch(ln); len(tm) == 2 {
+				if ts, err := strconv.ParseFloat(tm[1], 64); err == nil && ts <= preDmesgTS {
+					break
+				}
+			}
+		}
+		if strings.Contains(ln, "suspend entry") {
+			break
+		}
 		if spmSec == 0 {
 			if m := reSPMSuspended.FindStringSubmatch(ln); len(m) == 2 {
 				spmSec, _ = strconv.ParseFloat(m[1], 64)
@@ -786,35 +1087,53 @@ func (s *SleepService) parseWakeDmesg() (reason string, spmSec float64) {
 		}
 		if reason == "" {
 			if m := reResumeIRQ.FindStringSubmatch(ln); len(m) == 2 {
-				switch m[1] {
-				case strconv.Itoa(sleepWPSIRQ):
-					reason = "wps"
-				case "343":
-					reason = "rtc"
-				case "43", "45", "46":
+				reason = s.classifyWakeIRQ(m[1])
+				detail = "IRQ " + m[1]
+			} else if m := reSystemIRQ.FindStringSubmatch(ln); len(m) == 3 {
+				reason = s.classifyWakeIRQ(m[1])
+				detail = "IRQ " + m[1] + " (" + m[2] + ")"
+			} else if m := reSPMWakeBy.FindStringSubmatch(ln); len(m) == 2 {
+				src := m[1]
+				detail = src
+				switch {
+				case strings.Contains(src, "CCIF") || strings.Contains(src, "MD1") || strings.Contains(src, "MD2AP"):
 					reason = "modem"
+				case strings.Contains(src, "EINT"):
+					// R12_EINT_EVENT pode ser WPS, RTC (rcs_irq) ou outro EINT; continua procurando linha de IRQ mais especifica
+					reason = ""
 				default:
-					reason = "irq_" + m[1]
+					reason = "spm_" + strings.ToLower(src)
 				}
-			} else if strings.Contains(ln, "R12_CCIF") {
-				reason = "modem"
+			} else if strings.Contains(ln, "Wakeup pending") || strings.Contains(ln, "abort") || strings.Contains(ln, "Abort") {
+				reason = "busy"
+				detail = ln
 			}
 		}
 	}
 	if reason == "" {
-		reason = "unknown"
+		if detail != "" {
+			reason = "spm_" + strings.ToLower(detail)
+		} else {
+			reason = "unknown"
+		}
 	}
-	return reason, spmSec
+	return reason, detail, spmSec
 }
 
-func (s *SleepService) runS3Cycle(level string, timerSec int, _ string) {
+func (s *SleepService) armRTCWakealarm(targetEpoch int64) {
+	if !s.rtcSupported() {
+		return
+	}
+	rtcAlarmPath := filepath.Join(s.sysRoot, "class", "rtc", "rtc0", "wakealarm")
+	_ = os.WriteFile(rtcAlarmPath, []byte("0\n"), 0o644)
+	if targetEpoch > 0 {
+		_ = os.WriteFile(rtcAlarmPath, []byte(strconv.FormatInt(targetEpoch, 10)+"\n"), 0o644)
+	}
+}
+
+func (s *SleepService) runS3Cycle(level string, timerSec int, source string) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-
-	cfunOff := "AT+CFUN=4"
-	if level == sleepLevelS3Max {
-		cfunOff = "AT+CFUN=0"
-	}
 
 	var releaseVW func()
 	if s.vw != nil {
@@ -827,15 +1146,16 @@ func (s *SleepService) runS3Cycle(level string, timerSec int, _ string) {
 		diagPort = s.diagPause()
 	}
 
+	// Desativa autosleep do kernel cedo para evitar disputa durante o desligamento do Wi-Fi/modem
+	autosleepPath := filepath.Join(s.sysRoot, "power", "autosleep")
+	_ = os.WriteFile(autosleepPath, []byte("off\n"), 0o644)
+
+	// Desativa wakeup da controladora USB durante S3 (evita cabos/perifericos USB acordando o roteador)
+	savedUSBWake := s.disableUSBWakeup()
+
 	wifiUp := s.detectActiveWifiIfaces()
+	savedDataSwitch := s.readDataSwitch(s.sh)
 	now := s.now()
-	s.writeVolatileState(sleepVolatileState{
-		Level:     level,
-		SavedWifi: wifiUp,
-		DiagPort:  diagPort,
-		StartedAt: now.Unix(),
-		TimerSec:  timerSec,
-	})
 
 	s.stateMu.Lock()
 	s.sleeping = true
@@ -846,7 +1166,19 @@ func (s *SleepService) runS3Cycle(level string, timerSec int, _ string) {
 	s.savedWifi = wifiUp
 	s.stateMu.Unlock()
 
-	// 1. Desliga ventoinha (gear 0 / 0 RPM), apaga LEDs, desliga RF celular (CFUN=4/0) e derruba Wi-Fi sequencialmente
+	dataSwitchCopy := savedDataSwitch
+	volState := sleepVolatileState{
+		Level:           level,
+		SavedWifi:       wifiUp,
+		SavedDataSwitch: &dataSwitchCopy,
+		SavedUSBWake:    savedUSBWake,
+		DiagPort:        diagPort,
+		StartedAt:       now.Unix(),
+		TimerSec:        timerSec,
+	}
+	s.writeVolatileState(volState)
+
+	// 1. Desliga ventoinha (gear 0 / 0 RPM) e apaga LEDs
 	if s.fan != nil {
 		if err := s.fan.SuspendForSleep(); err != nil {
 			log.Printf("sleep: aviso ao desligar ventoinha: %v", err)
@@ -856,36 +1188,172 @@ func (s *SleepService) runS3Cycle(level string, timerSec int, _ string) {
 	if s.phoneLED != nil {
 		s.phoneLED(false)
 	}
-	_, _ = s.modem.AT(cfunOff, 10*time.Second, false)
-	s.setWifiIfacesDown(wifiUp)
 
-	// 2. Aguarda 2s de acomodacao do mt_wifi/mtk_warp antes de suspender PCIe (evita dumpRxRing)
+	// 2. Desmonta CLAT/rotas backup IPv6 e desconecta o PDN (set_data_switch 0 -> disconnected)
+	// ANTES de derrubar o Wi-Fi, evitando corrida com radvd/npd6/cos no br0 (causa de travamento em "disconnecting").
+	if s.onPreS3 != nil {
+		s.onPreS3()
+	}
+	tDataOff := s.now()
+	s.disconnectDataForS3(savedDataSwitch)
+	dataOffSec := s.now().Sub(tDataOff).Seconds()
+
+	// 3. Derruba Wi-Fi (MBSS -> principais) e aguarda 2s de acomodacao do mt_wifi/mtk_warp
+	// ANTES de desligar o radio celular (evita dumpRxRing no PCIe e evita janela de 5s no radio).
+	tWifiDown := s.now()
+	s.setWifiIfacesDown(wifiUp)
+	wifiDownSec := roundN(s.now().Sub(tWifiDown).Seconds(), 1)
 	s.sleepFn(2 * time.Second)
 
-	// 3. Programa RTC wakealarm (sempre usando since_epoch do proprio RTC, nunca date +%s!)
-	rtcAlarmPath := filepath.Join(s.sysRoot, "class", "rtc", "rtc0", "wakealarm")
-	if timerSec > 0 && s.rtcSupported() {
-		epochStr := readTrimFile(filepath.Join(s.sysRoot, "class", "rtc", "rtc0", "since_epoch"))
-		if epoch, err := strconv.ParseInt(epochStr, 10, 64); err == nil {
-			_ = os.WriteFile(rtcAlarmPath, []byte("0\n"), 0o644)
-			_ = os.WriteFile(rtcAlarmPath, []byte(strconv.FormatInt(epoch+int64(timerSec), 10)+"\n"), 0o644)
+	// 4. Desliga o radio celular (set_mode 1 para s3_max ou AT+CFUN=4 para s3_fast)
+	tRadioOff := s.now()
+	usedSetMode := s.powerOffRadioForS3(level)
+	modemOffSec := roundN(dataOffSec+s.now().Sub(tRadioOff).Seconds(), 1)
+	volState.UsedSetMode = usedSetMode
+	s.writeVolatileState(volState)
+
+	// Aguarda acomodacao do ccci_fsd (gravacao de NVRAM) e desconexao do ccmni antes de entrar em S3
+	if level == sleepLevelS3Max {
+		s.sleepFn(2500 * time.Millisecond)
+	} else {
+		s.sleepFn(2 * time.Second)
+	}
+
+	// 4. Sempre limpa wakealarm antigo (inclusive quando timerSec == 0!) e programa RTC se houver timer
+	var targetEpoch int64
+	if s.rtcSupported() {
+		if timerSec > 0 {
+			if epoch, ok := s.readRTCEpoch(); ok {
+				targetEpoch = epoch + int64(timerSec)
+			}
+		}
+		s.armRTCWakealarm(targetEpoch)
+	}
+	_, _ = s.sh.Run("sync", 5*time.Second)
+
+	// 5. Loop de guarda S3: ignora despertares espurios (CCIF0, ccci_fsd, DPMAIF, EBUSY, etc.)
+	// e volta imediatamente para S3, acordando de verdade apenas por WPS, Timer RTC, botao fisico
+	// ou se atingir o limite de seguranca de falhas consecutivas.
+	tEnter := s.now()
+	var (
+		reason              string
+		wakeDetail          string
+		totalSpmSec         float64
+		s3Attempts          int
+		spuriousCount       int
+		consecShortSpurious int
+		spuriousDetails     []string
+		lastS3Err           error
+	)
+
+	for {
+		s3Attempts++
+		preDmesgTS := s.readLastDmesgTS()
+		preWPS, hasWPSCount := s.readWPSIRQCount()
+
+		s3Err := os.WriteFile(filepath.Join(s.sysRoot, "power", "state"), []byte("mem\n"), 0o644)
+		postWPS, _ := s.readWPSIRQCount()
+		nowEpoch, hasEpoch := s.readRTCEpoch()
+		rawReason, rawDetail, spmSec := s.parseWakeDmesgSince(preDmesgTS)
+		if spmSec > 0 {
+			totalSpmSec += spmSec
+		}
+
+		// Verifica se foi um despertar genuino
+		if (hasWPSCount && postWPS > preWPS) || rawReason == "wps" {
+			reason = "wps"
+			wakeDetail = rawDetail
+			lastS3Err = nil
+			break
+		}
+		if timerSec > 0 && ((hasEpoch && targetEpoch > 0 && nowEpoch >= targetEpoch-2) ||
+			(rawReason == "rtc" && (!hasEpoch || targetEpoch == 0 || nowEpoch >= targetEpoch-5 || totalSpmSec >= float64(timerSec)-3.0))) {
+			reason = "rtc"
+			wakeDetail = rawDetail
+			lastS3Err = nil
+			break
+		}
+		if rawReason == "button" {
+			reason = "button"
+			wakeDetail = rawDetail
+			lastS3Err = nil
+			break
+		}
+
+		// Em ambientes nao-Linux (testes sem kernel real), se dmesg retornou um motivo terminal conhecido ou erro sem IRQ, respeita
+		if !s.isLinux() && rawReason == "rtc" {
+			reason = "rtc"
+			wakeDetail = rawDetail
+			break
+		}
+
+		// Despertar espurio! Registra e tenta voltar para S3 com limite de seguranca.
+		spuriousCount++
+		if spmSec < sleepShortSpuriousSec {
+			consecShortSpurious++
+		} else {
+			consecShortSpurious = 0
+		}
+		if s3Err != nil {
+			lastS3Err = s3Err
+			if rawReason == "unknown" {
+				rawReason = "busy"
+				rawDetail = s3Err.Error()
+			}
+		}
+		log.Printf("sleep: despertar espúrio #%d (%s / %s, spm=%.1fs, err=%v) — voltando ao S3",
+			spuriousCount, rawReason, rawDetail, spmSec, s3Err)
+		if len(spuriousDetails) < 12 {
+			spuriousDetails = append(spuriousDetails, fmt.Sprintf("#%d %s (%s, spm=%.1fs)", spuriousCount, rawReason, rawDetail, spmSec))
+		}
+
+		if consecShortSpurious >= sleepMaxShortSpurious || spuriousCount >= sleepMaxTotalSpurious {
+			reason = rawReason
+			if reason == "unknown" && lastS3Err != nil {
+				reason = "error"
+			}
+			wakeDetail = rawDetail
+			log.Printf("sleep: limite de despertares espúrios atingido (curtos=%d total=%d, %s / %s) — encerrando suspensão",
+				consecShortSpurious, spuriousCount, reason, wakeDetail)
+			break
+		}
+
+		// Pequena acomodacao para o evento espurio (ex.: ccci_fsd / pm_wakeup_pending) drenar
+		s.sleepFn(1500 * time.Millisecond)
+
+		// Re-checa se o usuario apertou WPS ou o timer expirou durante a acomodacao
+		if postWPS2, ok := s.readWPSIRQCount(); ok && hasWPSCount && postWPS2 > preWPS {
+			reason = "wps"
+			lastS3Err = nil
+			break
+		}
+		if timerSec > 0 && targetEpoch > 0 {
+			if ep2, ok := s.readRTCEpoch(); ok {
+				if ep2 >= targetEpoch-1 {
+					reason = "rtc"
+					lastS3Err = nil
+					break
+				}
+				s.armRTCWakealarm(targetEpoch)
+			}
+		}
+
+		// Se o modem causou o despertar espurio, confirma que continua desligado antes de re-suspender
+		if rawReason == "modem" {
+			if cf := s.readCFUN(s.sh); cf == 1 {
+				log.Printf("sleep: modem voltou para CFUN=1 durante despertar espúrio — reaplicando suspensão do modem")
+				usedSetMode = s.suspendModemForS3(level, savedDataSwitch)
+				s.sleepFn(1500 * time.Millisecond)
+			}
 		}
 	}
 
-	// 4. Desativa autosleep da Quectel, faz sync e entra em S3 (mem)
-	autosleepPath := filepath.Join(s.sysRoot, "power", "autosleep")
-	_ = os.WriteFile(autosleepPath, []byte("off\n"), 0o644)
-	_, _ = s.sh.Run("sync", 5*time.Second)
-
-	tEnter := s.now()
-	s3Err := os.WriteFile(filepath.Join(s.sysRoot, "power", "state"), []byte("mem\n"), 0o644)
 	tWake := s.now()
 
-	// 5. Acordou! Restaura imediatamente autosleep, wakealarm, LEDs e controle da ventoinha
+	// 6. Acordou! Restaura imediatamente autosleep, wakealarm, USB wakeup, LEDs e controle da ventoinha
 	_ = os.WriteFile(autosleepPath, []byte("mem\n"), 0o644)
-	if s.rtcSupported() {
-		_ = os.WriteFile(rtcAlarmPath, []byte("0\n"), 0o644)
-	}
+	s.armRTCWakealarm(0)
+	s.restoreUSBWakeup(savedUSBWake)
 	_ = os.WriteFile(filepath.Join(s.procRoot, "tp_led_switch"), []byte("1\n"), 0o644)
 	if s.phoneLED != nil && s.phoneLEDEnabled != nil && s.phoneLEDEnabled() {
 		s.phoneLED(true)
@@ -896,24 +1364,33 @@ func (s *SleepService) runS3Cycle(level string, timerSec int, _ string) {
 		}
 	}
 
-	reason, spmSec := s.parseWakeDmesg()
-	if reason == "unknown" && s3Err != nil {
-		reason = "error"
-	}
+	// 7. Recuperacao PARALELA: modem + PDN + CLAT em runner proprio enquanto Wi-Fi sobe no runner principal!
+	// Assim Ethernet/CLAT/PDN voltam imediatamente (~10-12s) sem esperar 2.4GHz+5GHz terminarem ifconfig up (~21s).
+	var (
+		wg         sync.WaitGroup
+		pdnSec     float64
+		pdnOK      bool
+		modemOnSec float64
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		tM := s.now()
+		s.restoreModemAfterS3(level, usedSetMode, savedDataSwitch)
+		modemOnSec = roundN(s.now().Sub(tM).Seconds(), 1)
+		if s.onPDNBack != nil {
+			s.onPDNBack()
+		}
+		pdnSec, pdnOK = s.waitPDNReady(s.modemRunner(), tWake, 45*time.Second, savedDataSwitch)
+		if s.onPDNBack != nil {
+			s.onPDNBack()
+		}
+	}()
 
-	// 6. Recuperacao otimizada sem contencao no shell:
-	// Primeiro envia AT+CFUN=1 (<1s) para o modem MD1 iniciar o attach 5G/4G imediatamente em hardware;
-	// em seguida sobe as interfaces Wi-Fi (~9s) enquanto o modem reconecta em paralelo;
-	// por fim aguarda o PDN responder ping 1.1.1.1 / IPv6 medindo o tempo total a partir de tWake.
-	s.restoreModemCFUN1()
 	tW := s.now()
 	s.setWifiIfacesUp(wifiUp)
 	wifiSec := roundN(s.now().Sub(tW).Seconds(), 1)
-	pdnSec, pdnOK := s.waitPDNReady(tWake, 45*time.Second)
-
-	if s.onPDNBack != nil {
-		s.onPDNBack()
-	}
+	wg.Wait()
 	if diagPort > 0 && s.diagResume != nil {
 		s.diagResume(diagPort)
 	}
@@ -922,23 +1399,36 @@ func (s *SleepService) runS3Cycle(level string, timerSec int, _ string) {
 	}
 	_ = os.Remove(s.stateFile)
 
-	dur := spmSec
+	dur := totalSpmSec
 	if dur <= 0 {
 		dur = roundN(tWake.Sub(tEnter).Seconds(), 1)
 	}
 	rec := SleepRecord{
-		Level:       level,
-		LevelLabel:  sleepLevelLabel(level),
-		StartedAt:   now.Unix(),
-		WokeAt:      tWake.Unix(),
-		DurationSec: roundN(dur, 1),
-		WakeReason:  reason,
-		WifiSec:     wifiSec,
-		PdnSec:      pdnSec,
-		PdnOK:       pdnOK,
+		Level:         level,
+		LevelLabel:    sleepLevelLabel(level),
+		StartedAt:     now.Unix(),
+		WokeAt:        tWake.Unix(),
+		DurationSec:   roundN(dur, 1),
+		WakeReason:    reason,
+		WakeDetail:    wakeDetail,
+		SpuriousWakes: spuriousCount,
+		WifiSec:       wifiSec,
+		PdnSec:        pdnSec,
+		PdnOK:         pdnOK,
+		Phases: &SleepPhases{
+			WifiDownSec:     wifiDownSec,
+			ModemOffSec:     modemOffSec,
+			UsedSetMode:     usedSetMode,
+			S3Attempts:      s3Attempts,
+			ModemOnSec:      modemOnSec,
+			WifiUpSec:       wifiSec,
+			SpuriousDetails: spuriousDetails,
+		},
 	}
-	if s3Err != nil {
-		rec.Error = s3Err.Error()
+	if lastS3Err != nil {
+		rec.Error = lastS3Err.Error()
+	} else if consecShortSpurious >= sleepMaxShortSpurious && wakeDetail != "" {
+		rec.Error = fmt.Sprintf("Suspensão interrompida após %d despertares espúrios (%s)", consecShortSpurious, wakeDetail)
 	}
 
 	s.stateMu.Lock()
@@ -953,7 +1443,7 @@ func (s *SleepService) runS3Cycle(level string, timerSec int, _ string) {
 	if s.onChange != nil {
 		s.onChange()
 	}
-	if s.onWake != nil {
+	if s.onWake != nil && source != "diag" {
 		go s.onWake(rec)
 	}
 }
@@ -973,6 +1463,10 @@ func WakeReasonLabel(reason string) string {
 		return "Manual"
 	case "modem":
 		return "Modem"
+	case "button":
+		return "Botão"
+	case "busy":
+		return "Ocupado"
 	case "error":
 		return "Falha S3"
 	default:

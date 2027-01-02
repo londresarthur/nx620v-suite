@@ -13,15 +13,19 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Air
 import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.DeviceThermostat
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Lan
 import androidx.compose.material.icons.filled.Lightbulb
 import androidx.compose.material.icons.filled.Memory
@@ -34,6 +38,7 @@ import androidx.compose.material.icons.filled.SettingsEthernet
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuAnchorType
@@ -53,6 +58,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -60,12 +66,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.nx620v.suite.data.SleepDiagStatusInfo
 import com.nx620v.suite.data.SleepStatusInfo
+import kotlinx.coroutines.delay
 import com.nx620v.suite.ui.AppUiState
 import com.nx620v.suite.ui.MainViewModel
 import com.nx620v.suite.ui.components.DangerConfirmDialog
@@ -73,6 +82,7 @@ import com.nx620v.suite.ui.components.MetricTile
 import com.nx620v.suite.ui.components.NxHelpLabel
 import com.nx620v.suite.ui.components.SectionCard
 import com.nx620v.suite.ui.components.StatusPill
+import com.nx620v.suite.ui.theme.LocalNxSemanticColors
 import com.nx620v.suite.ui.theme.SignalFair
 import com.nx620v.suite.ui.theme.SignalGood
 import com.nx620v.suite.ui.theme.SignalPoor
@@ -787,11 +797,17 @@ fun HardwareScreen(
 
         // Suspensão & Economia (Deep Sleep S3 + Eco Conectado)
         item {
+            val ctx = LocalContext.current
             SleepPowerSectionCard(
                 sleep = hw.sleep,
+                sleepDiag = hw.sleepDiag,
                 busy = state.busy,
                 onSuspend = { lvl, timerSec -> vm.startSleep(lvl, timerSec) },
                 onWake = { vm.wakeFromSleep() },
+                onRefreshDiag = { vm.refreshSleepDiag() },
+                onStartDiag = { includeS3Max -> vm.startSleepDiag(includeS3Max) },
+                onExportDiag = { vm.exportSleepDiagMarkdown(ctx) },
+                onCopyDiag = { vm.copySleepDiagMarkdown(ctx) },
             )
         }
 
@@ -873,6 +889,9 @@ private fun sleepWakeReasonLabel(reason: String): String = when (reason) {
     "sms" -> "SMS"
     "manual" -> "Manual"
     "modem" -> "Modem"
+    "button" -> "Botão"
+    "busy" -> "Ocupado"
+    "error" -> "Falha S3"
     else -> reason.ifBlank { "--" }
 }
 
@@ -880,11 +899,17 @@ private fun sleepWakeReasonLabel(reason: String): String = when (reason) {
 @Composable
 private fun SleepPowerSectionCard(
     sleep: SleepStatusInfo,
+    sleepDiag: SleepDiagStatusInfo,
     busy: Boolean,
     onSuspend: (String, Int) -> Unit,
     onWake: () -> Unit,
+    onRefreshDiag: () -> Unit,
+    onStartDiag: (Boolean) -> Unit,
+    onExportDiag: () -> Unit,
+    onCopyDiag: () -> Unit,
 ) {
     val maxDays = sleep.maxTimerDays.coerceAtLeast(1)
+    val sem = LocalNxSemanticColors.current
     var selectedLevel by remember(sleep.s3Supported) {
         mutableStateOf(if (sleep.s3Supported) "s3_fast" else "eco")
     }
@@ -894,6 +919,18 @@ private fun SleepPowerSectionCard(
     var hours by remember { mutableIntStateOf(1) }
     var mins by remember { mutableIntStateOf(30) }
     var confirmOpen by remember { mutableStateOf(false) }
+    var diagOpen by remember { mutableStateOf(false) }
+    var diagIncludeS3Max by remember { mutableStateOf(true) }
+
+    LaunchedEffect(diagOpen, sleepDiag.running) {
+        if (diagOpen) {
+            onRefreshDiag()
+        }
+        while (diagOpen && sleepDiag.running) {
+            delay(3_000L)
+            onRefreshDiag()
+        }
+    }
 
     val isEcoActive = sleep.sleeping && sleep.level == "eco"
     val isS3 = selectedLevel == "s3_fast" || selectedLevel == "s3_max"
@@ -948,7 +985,188 @@ private fun SleepPowerSectionCard(
         "Atenção: o botão WPS não acordará este firmware — o despertar dependerá apenas do Timer RTC ($timerLabel)."
     } else ""
 
-    val canSuspend = !busy && !isEcoActive && !sleep.transitioning && blockedReason.isEmpty()
+    val canSuspend = !busy && !isEcoActive && !sleep.transitioning && !sleepDiag.running && blockedReason.isEmpty()
+
+    if (diagOpen) {
+        val diagScroll = rememberScrollState()
+        val rtcOk = sleep.rtcSupported || sleepDiag.rtcSupported
+        AlertDialog(
+            onDismissRequest = { diagOpen = false },
+            title = { Text("Diagnóstico de suspensão") },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(diagScroll),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        "Executa automaticamente os níveis disponíveis (Eco 10 s, S3 Rápido 20 s e opcionalmente S3 Máximo 20 s) via Timer RTC. Durante o S3 não há nenhum polling extra — o relatório .md sanitizado é montado apenas após cada despertar (~2 min no total).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (!rtcOk) {
+                        Text(
+                            "Timer RTC indisponível neste kernel — o diagnóstico automático exige wakealarm para garantir o retorno seguro.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SignalFair,
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Checkbox(
+                            checked = diagIncludeS3Max && sleep.s3Supported,
+                            enabled = !sleepDiag.running && sleep.s3Supported,
+                            onCheckedChange = { diagIncludeS3Max = it },
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Incluir Nível 3 · S3 Máximo (CFUN=0)", style = MaterialTheme.typography.bodySmall)
+                            Text(
+                                "Desmarque se o chip SIM exigir PIN ao reiniciar.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+
+                    if (sleepDiag.running) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    sleepDiag.currentStep.ifBlank { "Executando bateria..." },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                )
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                Text(
+                                    "Wi-Fi e internet caem temporariamente durante o S3. Este painel reconecta automaticamente ao acordar.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                                )
+                            }
+                        }
+                    }
+
+                    if (sleepDiag.error.isNotBlank()) {
+                        Text(
+                            sleepDiag.error,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+
+                    if (sleepDiag.steps.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            sleepDiag.steps.forEach { st ->
+                                val (pillLabel, pillColor) = when (st.status) {
+                                    "ok" -> "OK" to sem.success
+                                    "warn" -> "Alerta" to sem.warning
+                                    "fail" -> "Falha" to MaterialTheme.colorScheme.error
+                                    "running" -> "Testando" to MaterialTheme.colorScheme.primary
+                                    "skipped" -> "Ignorado" to MaterialTheme.colorScheme.outline
+                                    else -> "Pendente" to MaterialTheme.colorScheme.outline
+                                }
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.5f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(
+                                                st.label.ifBlank { st.level },
+                                                style = MaterialTheme.typography.labelMedium,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            StatusPill(text = pillLabel, color = pillColor)
+                                        }
+                                        if (st.status in listOf("ok", "warn", "fail")) {
+                                            val v4Tag = if (st.nativeIpv4Ok) "IPv4 nativo" else if (st.ipv4Ok) "IPv4 OK" else "IPv4 falha"
+                                            val v6Tag = if (st.ipv6Ok) "IPv6 OK" else "IPv6 falha"
+                                            Text(
+                                                String.format(
+                                                    Locale.US,
+                                                    "%.1fs · %s · espúrios=%d · Wi-Fi %.1fs · PDN %.1fs · %s · %s",
+                                                    st.durationSec,
+                                                    sleepWakeReasonLabel(st.wakeReason),
+                                                    st.spuriousWakes,
+                                                    st.wifiSec,
+                                                    st.pdnSec,
+                                                    v4Tag,
+                                                    v6Tag,
+                                                ),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontFamily = FontFamily.Monospace,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                        if (st.note.isNotBlank()) {
+                                            Text(
+                                                st.note,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (st.status == "fail") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (sleepDiag.hasReport && !sleepDiag.running) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FilledTonalButton(
+                                onClick = onExportDiag,
+                                enabled = !busy,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.Filled.Download, contentDescription = null)
+                                Text(" Baixar .md")
+                            }
+                            OutlinedButton(
+                                onClick = onCopyDiag,
+                                enabled = !busy,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.Filled.ContentCopy, contentDescription = null)
+                                Text(" Copiar .md")
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { onStartDiag(diagIncludeS3Max && sleep.s3Supported) },
+                    enabled = !busy && !sleepDiag.running && !isEcoActive && !sleep.transitioning && rtcOk,
+                ) {
+                    Text(if (sleepDiag.hasReport) "Testar novamente" else "Iniciar bateria")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { diagOpen = false }) { Text("Fechar") }
+            },
+        )
+    }
 
     if (confirmOpen) {
         AlertDialog(
@@ -1170,28 +1388,42 @@ private fun SleepPowerSectionCard(
 
         // Resumo discreto do último sono (sem variação térmica)
         sleep.lastSleep?.let { last ->
+            val errSuffix = if (last.error.isNotBlank()) " · ${last.error}" else ""
             Text(
                 text = String.format(
                     Locale.US,
-                    "Último sono: %s · %s · %s · PDN em %.1f s",
+                    "Último sono: %s · %s · %s · PDN em %.1f s%s",
                     last.levelLabel.ifBlank { last.level },
                     formatSleepSecondsCompact(last.durationSec),
                     sleepWakeReasonLabel(last.wakeReason),
                     last.pdnSec,
+                    errSuffix,
                 ),
                 style = MaterialTheme.typography.labelSmall,
                 fontFamily = FontFamily.Monospace,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = if (last.error.isNotBlank()) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
 
-        Button(
-            onClick = { confirmOpen = true },
-            enabled = canSuspend,
+        Row(
             modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Icon(Icons.Filled.Bedtime, contentDescription = null)
-            Text("  Suspender agora")
+            Button(
+                onClick = { confirmOpen = true },
+                enabled = canSuspend,
+                modifier = Modifier.weight(1f),
+            ) {
+                Icon(Icons.Filled.Bedtime, contentDescription = null)
+                Text("  Suspender agora")
+            }
+            OutlinedButton(
+                onClick = { diagOpen = true },
+                enabled = !busy,
+            ) {
+                Icon(Icons.Filled.BugReport, contentDescription = null)
+                Text(if (sleepDiag.running) " Rodando..." else " Diagnóstico")
+            }
         }
     }
 }

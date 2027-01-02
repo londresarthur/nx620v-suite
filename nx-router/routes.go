@@ -755,6 +755,44 @@ func (s *Server) routes(mux *http.ServeMux) {
 		_ = decode(r, &q)
 		return s.sleep.Wake(or(q.Reason, "manual"))
 	})
+	at("GET /api/power/sleep/diag", func(r *http.Request) (any, error) {
+		if s.sleepDiag == nil {
+			return M{"running": false, "phase": "idle", "has_report": false, "rtc_supported": false, "s3_supported": false}, nil
+		}
+		return s.sleepDiag.Status(), nil
+	})
+	at("POST /api/power/sleep/diag/start", func(r *http.Request) (any, error) {
+		if s.sleepDiag == nil {
+			return nil, badRequest("Diagnóstico de suspensão indisponível.")
+		}
+		q := struct {
+			IncludeS3Max *bool `json:"include_s3_max"`
+		}{}
+		_ = decode(r, &q)
+		inc := true
+		if q.IncludeS3Max != nil {
+			inc = *q.IncludeS3Max
+		}
+		return s.sleepDiag.Start(inc)
+	})
+	mux.HandleFunc("GET /api/power/sleep/diag/report.md", s.guard(func(w http.ResponseWriter, r *http.Request) {
+		if s.sleepDiag == nil {
+			fail(w, http.StatusNotFound, "Diagnóstico de suspensão indisponível.")
+			return
+		}
+		fname, md, err := s.sleepDiag.Report()
+		if err != nil {
+			failErr(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+		if r.URL.Query().Get("inline") != "1" {
+			w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, fname))
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(200)
+		_, _ = io.WriteString(w, md)
+	}))
 	at("GET /api/hw/history", func(r *http.Request) (any, error) {
 		if s.hwHist == nil {
 			return M{"interval_s": 5, "capacity": 0, "count": 0, "vsys_stats": M{}, "samples": []hwSample{}}, nil

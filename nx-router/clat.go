@@ -57,6 +57,7 @@ type ClatService struct {
 	sh       Runner
 	store    *Store
 	onChange func()
+	paused   func() bool
 
 	startDP   func(name string, k *clatKey) (clatDataplane, error)
 	lookup64  func(ctx context.Context) ([12]byte, string, bool)
@@ -121,6 +122,9 @@ func (c *ClatService) Start(ctx context.Context) {
 			case <-lctx.Done():
 				return
 			case <-tk.C:
+				if c.paused != nil && c.paused() {
+					continue
+				}
 				c.Reconcile(lctx)
 			}
 		}
@@ -144,6 +148,22 @@ func (c *ClatService) Stop() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.teardownLocked()
+}
+
+// PrepareForSleep desmonta clat0 e limpa rotas backup IPv6 (metric 256) em ccmni*
+// antes do mobile_cli set_data_switch 0, evitando interferencia com mtk_netagent/mobile no ifdown.
+func (c *ClatService) PrepareForSleep() {
+	c.mu.Lock()
+	changed := c.active
+	c.teardownLocked()
+	sh := c.sh
+	c.mu.Unlock()
+	if sh != nil {
+		_, _ = sh.Run(`for d in ccmni0 ccmni1 ccmni2 ccmni3 ccmni4 ccmni5; do ip -6 route del default dev "$d" metric 256 2>/dev/null || true; done`, 5*time.Second)
+	}
+	if changed && c.onChange != nil {
+		go c.onChange()
+	}
 }
 
 func (c *ClatService) SetMode(ctx context.Context, mode string) (M, error) {

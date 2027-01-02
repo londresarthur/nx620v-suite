@@ -1,6 +1,8 @@
 package com.nx620v.suite.ui
 
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -1663,6 +1665,130 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         afterAction = { refreshHardwareSuspend() },
     ) {
         remoteGateway.wakeFromSleep("manual")
+    }
+
+    fun refreshSleepDiag() {
+        if (!hasLocalNetworkAccess()) return
+        viewModelScope.launch {
+            val res = runCatchingNonCancel {
+                withContext(Dispatchers.IO) { remoteGateway.getSleepDiagStatus() }
+            }
+            res.onSuccess { diag ->
+                _state.update { it.copy(hardware = it.hardware.copy(sleepDiag = diag)) }
+            }
+        }
+    }
+
+    fun startSleepDiag(includeS3Max: Boolean) {
+        if (!hasLocalNetworkAccess()) return
+        viewModelScope.launch {
+            _state.update { it.copy(busy = true) }
+            val res = withContext(Dispatchers.IO) {
+                runCatching { remoteGateway.startSleepDiag(includeS3Max) }
+            }
+            res.onSuccess { diag ->
+                _state.update {
+                    it.copy(
+                        busy = false,
+                        hardware = it.hardware.copy(sleepDiag = diag),
+                        snackbarMessage = "Diagnóstico de suspensão iniciado (~2 min). O roteador vai suspender e acordar sozinho.",
+                    )
+                }
+            }.onFailure { err ->
+                _state.update {
+                    it.copy(
+                        busy = false,
+                        snackbarMessage = "Erro ao iniciar diagnóstico: ${err.message}",
+                    )
+                }
+            }
+        }
+    }
+
+    fun exportSleepDiagMarkdown(context: Context) {
+        if (!hasLocalNetworkAccess()) return
+        viewModelScope.launch {
+            _state.update { it.copy(busy = true) }
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val (filename, md) = remoteGateway.downloadSleepDiagMarkdown()
+                    val safeName = filename.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                        .ifBlank { "nx620v-sleep-diag.md" }
+                    val reportDir = File(context.cacheDir, "reports").apply { mkdirs() }
+                    val cacheFile = File(reportDir, safeName)
+                    cacheFile.writeText(md, Charsets.UTF_8)
+
+                    var savedToDownloads = false
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        runCatching {
+                            val values = ContentValues().apply {
+                                put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                                put(MediaStore.Downloads.MIME_TYPE, "text/markdown")
+                                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                            }
+                            val resolver = context.contentResolver
+                            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                            if (uri != null) {
+                                resolver.openOutputStream(uri)?.use { it.write(md.toByteArray(Charsets.UTF_8)) }
+                                savedToDownloads = true
+                            }
+                        }
+                    }
+                    Triple(safeName, cacheFile, savedToDownloads)
+                }
+            }
+            res.onSuccess { (safeName, cacheFile, savedToDownloads) ->
+                _state.update {
+                    it.copy(
+                        busy = false,
+                        snackbarMessage = if (savedToDownloads) {
+                            "Relatório salvo em Downloads/$safeName"
+                        } else {
+                            "Relatório pronto para compartilhar ($safeName)"
+                        },
+                    )
+                }
+                runCatching {
+                    val shareUri = FileProvider.getUriForFile(
+                        context,
+                        "${context.packageName}.fileprovider",
+                        cacheFile,
+                    )
+                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/markdown"
+                        putExtra(Intent.EXTRA_STREAM, shareUri)
+                        putExtra(Intent.EXTRA_SUBJECT, safeName)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    val chooser = Intent.createChooser(sendIntent, "Exportar diagnóstico de suspensão (.md)")
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(chooser)
+                }
+            }.onFailure { err ->
+                _state.update {
+                    it.copy(
+                        busy = false,
+                        snackbarMessage = "Erro ao exportar diagnóstico (.md): ${err.message}",
+                    )
+                }
+            }
+        }
+    }
+
+    fun copySleepDiagMarkdown(context: Context) {
+        if (!hasLocalNetworkAccess()) return
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching { remoteGateway.downloadSleepDiagMarkdown().second }
+            }
+            res.onSuccess { md ->
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("nx620v-sleep-diag.md", md))
+                _state.update { it.copy(snackbarMessage = "Relatório sanitizado copiado para a área de transferência.") }
+            }.onFailure { err ->
+                _state.update { it.copy(snackbarMessage = "Erro ao copiar diagnóstico: ${err.message}") }
+            }
+        }
     }
 
     fun openQuickDiag() {

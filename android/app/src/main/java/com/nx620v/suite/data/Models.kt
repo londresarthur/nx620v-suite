@@ -697,6 +697,8 @@ data class SleepRecordInfo(
     val levelLabel: String = "",
     val durationSec: Double = 0.0,
     val wakeReason: String = "",
+    val wakeDetail: String = "",
+    val spuriousWakes: Int = 0,
     val wifiSec: Double = 0.0,
     val pdnSec: Double = 0.0,
     val pdnOk: Boolean = true,
@@ -716,6 +718,42 @@ data class SleepStatusInfo(
     val remainingSec: Int = 0,
     val maxTimerDays: Int = 90,
     val lastSleep: SleepRecordInfo? = null,
+)
+
+data class SleepDiagStepInfo(
+    val level: String = "",
+    val label: String = "",
+    val status: String = "pending", // pending, running, ok, warn, fail, skipped
+    val durationSec: Double = 0.0,
+    val wakeReason: String = "",
+    val wakeDetail: String = "",
+    val spuriousWakes: Int = 0,
+    val wifiSec: Double = 0.0,
+    val pdnSec: Double = 0.0,
+    val pdnOk: Boolean = false,
+    val ipv6Ok: Boolean = false,
+    val ipv4Ok: Boolean = false,
+    val nativeIpv4Ok: Boolean = false,
+    val nativeIpv4Sec: Double = 0.0,
+    val spmDelta: Int = 0,
+    val note: String = "",
+)
+
+data class SleepDiagStatusInfo(
+    val running: Boolean = false,
+    val phase: String = "idle", // idle, running, done, error
+    val currentStep: String = "",
+    val stepIndex: Int = 0,
+    val totalSteps: Int = 0,
+    val includeS3Max: Boolean = true,
+    val startedAt: Long = 0L,
+    val finishedAt: Long = 0L,
+    val hasReport: Boolean = false,
+    val reportBytes: Int = 0,
+    val rtcSupported: Boolean = false,
+    val s3Supported: Boolean = false,
+    val steps: List<SleepDiagStepInfo> = emptyList(),
+    val error: String = "",
 )
 
 data class QuickDiagCheckInfo(
@@ -759,6 +797,7 @@ data class HardwareOverview(
     val lanWiredCount: Int = 0,
     val lanWifiCount: Int = 0,
     val sleep: SleepStatusInfo = SleepStatusInfo(),
+    val sleepDiag: SleepDiagStatusInfo = SleepDiagStatusInfo(),
 )
 
 data class WifiRadioInfo(

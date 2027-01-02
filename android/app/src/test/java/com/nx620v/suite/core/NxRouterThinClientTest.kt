@@ -615,4 +615,54 @@ class NxRouterThinClientTest {
         assertEquals("ipv4", diag.checks[0].id)
         assertEquals(22.5, diag.checks[0].ms!!, 0.01)
     }
+
+    @Test
+    fun parseSleepDiagMapsStatusAndSteps() {
+        val raw = json.parseToJsonElement(
+            """
+            {
+              "running": false,
+              "phase": "done",
+              "current_step": "Concluído",
+              "step_index": 3,
+              "total_steps": 3,
+              "include_s3_max": true,
+              "has_report": true,
+              "report_bytes": 4210,
+              "rtc_supported": true,
+              "s3_supported": true,
+              "steps": [
+                {
+                  "level": "s3_fast",
+                  "label": "Nível 2 · S3 Rápido (CFUN=4)",
+                  "status": "ok",
+                  "duration_sec": 18.4,
+                  "wake_reason": "rtc",
+                  "wake_detail": "IRQ 343",
+                  "spurious_wakes": 0,
+                  "wifi_sec": 9.2,
+                  "pdn_sec": 11.4,
+                  "pdn_ok": true,
+                  "ipv6_ok": true,
+                  "ipv4_ok": true,
+                  "native_ipv4_ok": true,
+                  "native_ipv4_sec": 11.4,
+                  "spm_delta": 1
+                }
+              ]
+            }
+            """.trimIndent(),
+        ).jsonObject
+
+        val st = NxRouterJsonMapper.parseSleepDiagStatus(raw)
+        assertFalse(st.running)
+        assertEquals("done", st.phase)
+        assertTrue(st.hasReport)
+        assertEquals(4210, st.reportBytes)
+        assertEquals(1, st.steps.size)
+        assertEquals("s3_fast", st.steps[0].level)
+        assertEquals("ok", st.steps[0].status)
+        assertTrue(st.steps[0].nativeIpv4Ok)
+        assertEquals(11.4, st.steps[0].pdnSec, 0.01)
+    }
 }

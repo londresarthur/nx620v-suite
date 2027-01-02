@@ -427,6 +427,7 @@ class NxRouterRemoteGateway(
         val diag = runCatching { client.getJson("/api/suites/diag-stream") }.getOrNull()
         val ledsResp = runCatching { client.getJson("/api/hw/leds") }.getOrNull()
         val sleepResp = runCatching { client.getJson("/api/power/sleep") }.getOrNull()
+        val sleepDiagResp = runCatching { client.getJson("/api/power/sleep/diag") }.getOrNull()
         val merged = buildJsonObject {
             ov.forEach { (k, v) -> put(k, v) }
             if (fan != null) put("fan", fan)
@@ -435,6 +436,7 @@ class NxRouterRemoteGateway(
             val ledsArr = ledsResp?.get("leds")
             if (ledsArr != null) put("leds", ledsArr)
             if (sleepResp != null) put("sleep", sleepResp)
+            if (sleepDiagResp != null) put("sleep_diag", sleepDiagResp)
         }
         return NxRouterJsonMapper.parseHardware(merged) to NxRouterJsonMapper.parseLanClients(ov)
     }
@@ -577,6 +579,22 @@ class NxRouterRemoteGateway(
         )
         return "Roteador acordado! Wi-Fi e LEDs restaurados."
     }
+
+    fun getSleepDiagStatus(): SleepDiagStatusInfo =
+        NxRouterJsonMapper.parseSleepDiagStatus(client.getJson("/api/power/sleep/diag", timeoutSec = 10L))
+
+    fun startSleepDiag(includeS3Max: Boolean): SleepDiagStatusInfo {
+        val r = client.postJson(
+            "/api/power/sleep/diag/start",
+            buildJsonObject { put("include_s3_max", JsonPrimitive(includeS3Max)) },
+            timeoutSec = 15L,
+        )
+        val diagObj = (r["diag"] as? JsonObject) ?: r
+        return NxRouterJsonMapper.parseSleepDiagStatus(diagObj)
+    }
+
+    fun downloadSleepDiagMarkdown(): Pair<String, String> =
+        client.getText("/api/power/sleep/diag/report.md", timeoutSec = 20L)
 
     fun runQuickDiag(): QuickDiagResultInfo =
         NxRouterJsonMapper.parseQuickDiag(client.getJson("/api/net/quick-check", timeoutSec = 15L))

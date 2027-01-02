@@ -33,7 +33,7 @@ import (
 //go:embed all:web
 var webFS embed.FS
 
-const version = "2.3.1"
+const version = "2.3.2"
 
 const masked = "••••"
 
@@ -69,8 +69,9 @@ type Server struct {
 	vw      *vowifi.Service
 	rec     *Sessions
 	ubus    *Ubus
-	hwHist  *HwHistory
-	sleep   *SleepService
+	hwHist    *HwHistory
+	sleep     *SleepService
+	sleepDiag *SleepDiagService
 
 	bootID           func() string
 	bootEp           any
@@ -144,8 +145,10 @@ func NewServer(st *Store, m *Modem, api DataModel) (*Server, error) {
 		s.broadcastState("/api/power/sleep")
 	})
 	s.sleep.fan = s.fan
+	s.sleep.modemSh = &localShell{bin: "/bin/sh"}
 	s.sleep.phoneLED = setPhoneLED
 	s.sleep.phoneLEDEnabled = func() bool { return s.store.S("status_led_phone") == "1" }
+	s.clat.paused = s.sleep.InS3
 	s.sleep.diagPause = func() int {
 		st, err := s.sys.diagStatus()
 		if err != nil || !boolean(st["running"]) {
@@ -161,6 +164,11 @@ func NewServer(st *Store, m *Modem, api DataModel) (*Server, error) {
 	s.sleep.diagResume = func(port int) {
 		if port >= 1024 && port <= 65535 {
 			_, _ = s.sys.setDiag(true, port)
+		}
+	}
+	s.sleep.onPreS3 = func() {
+		if s.clat != nil {
+			s.clat.PrepareForSleep()
 		}
 	}
 	s.sleep.onPDNBack = func() {
@@ -181,6 +189,24 @@ func NewServer(st *Store, m *Modem, api DataModel) (*Server, error) {
 		en := fmt.Sprintf("NX620v woke up (%s · %s · trigger: %s · PDN in %.1f s).", rec.LevelLabel, dur, reason, rec.PdnSec)
 		s.tg.Notify(pt, en)
 	}
+	s.sleepDiag = NewSleepDiagService(s.sleep, m.sh, func() M {
+		clatOn := false
+		if s.clat != nil {
+			clatOn = boolean(s.clat.Status()["active"])
+		}
+		wgOn := false
+		if s.wg != nil {
+			wgOn = boolean(s.wg.Status()["active"])
+		}
+		fanSum := ""
+		if s.fan != nil {
+			fs := s.fan.Status()
+			fanSum = fmt.Sprintf("%s (gear %v)", str(fs["mode"]), fs["gear"])
+		}
+		return M{"clat_active": clatOn, "wg_active": wgOn, "fan_summary": fanSum}
+	}, func() {
+		s.broadcastState("/api/power/sleep/diag")
+	})
 	s.sys.restartUbus = s.ubus.Restart
 	s.wifi.pending = func() bool {
 		return boolean(s.rebootPrompt()["pending"]) || s.bootAutoApplying.Load() || s.bootWifi160Skipped() ||
@@ -1073,6 +1099,10 @@ func (s *Server) telemetry(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	last := s.last
 	s.mu.Unlock()
+	if s.sleep != nil && s.sleep.InS3() && last != nil {
+		reply(w, 200, last)
+		return
+	}
 	if fresh || last == nil {
 		var err error
 		last, err = s.collect(Scope{AT: true, CA: true, Bands: fresh, Overview: fresh, Mimo: fresh, Wifi: true, Thermals: true, Throttling: true, SysNet: true})
@@ -1160,6 +1190,9 @@ func (s *Server) Loop(stop <-chan struct{}) {
 				case <-stop:
 					return
 				case <-t.C:
+					if s.sleep != nil && s.sleep.InS3() {
+						continue
+					}
 					var w5c *float64
 					var rpm *int
 					if last := s.lastTelemetryMap(); len(last) > 0 {

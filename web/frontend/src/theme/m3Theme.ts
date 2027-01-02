@@ -109,21 +109,26 @@ export function createM3Theme(mode: PaletteMode) {
   const primaryMain = mode === 'dark' ? '#ADC6FF' : '#355CA8';
   const primaryContrast = mode === 'dark' ? '#002E69' : '#FFFFFF';
   const secondaryMain = mode === 'dark' ? '#BFC6DC' : '#575E71';
+  const secondaryContrast = mode === 'dark' ? '#1A202E' : '#FFFFFF';
   const errorMain = mode === 'dark' ? '#FFB4AB' : '#BA1A1A';
+  const errorContrast = mode === 'dark' ? '#690005' : '#FFFFFF';
   const successMain = mode === 'dark' ? '#6EE7B7' : '#1B7F46';
+  const successContrast = mode === 'dark' ? '#052E16' : '#FFFFFF';
   const warningMain = mode === 'dark' ? '#FBBF24' : '#A15C00';
+  const warningContrast = mode === 'dark' ? '#2B1700' : '#FFFFFF';
   const infoMain = mode === 'dark' ? '#7DD3FC' : '#026AA7';
+  const infoContrast = mode === 'dark' ? '#001E30' : '#FFFFFF';
 
   return createTheme({
     m3,
     palette: {
       mode,
       primary: { main: primaryMain, contrastText: primaryContrast },
-      secondary: { main: secondaryMain },
-      error: { main: errorMain },
-      success: { main: successMain },
-      warning: { main: warningMain },
-      info: { main: infoMain },
+      secondary: { main: secondaryMain, contrastText: secondaryContrast },
+      error: { main: errorMain, contrastText: errorContrast },
+      success: { main: successMain, contrastText: successContrast },
+      warning: { main: warningMain, contrastText: warningContrast },
+      info: { main: infoMain, contrastText: infoContrast },
       background: {
         default: m3.surface,
         paper: m3.surfaceContainerLow,

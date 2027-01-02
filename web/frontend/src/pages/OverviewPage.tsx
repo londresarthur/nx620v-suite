@@ -508,11 +508,12 @@ export const OverviewPage: React.FC = () => {
                     transition: 'background-color 180ms ease, color 180ms ease, opacity 180ms ease',
                     ...(effCa?.is_ulca
                       ? {
-                          bgcolor: 'success.main',
-                          color: 'success.contrastText',
+                          bgcolor: theme.m3.successContainer,
+                          color: theme.m3.onSuccessContainer,
+                          border: `1px solid ${theme.palette.success.main}`,
                         }
                       : {
-                          opacity: 0.38,
+                          opacity: 0.45,
                           color: 'text.secondary',
                           borderColor: theme.m3.outlineVariant,
                         }),

@@ -6,12 +6,15 @@ import {
   Card,
   CardContent,
   CardHeader,
+  Checkbox,
   Chip,
   Dialog,
   DialogActions,
   DialogContent,
   DialogTitle,
   FormControl,
+  FormControlLabel,
+  LinearProgress,
   MenuItem,
   Select,
   Stack,
@@ -21,12 +24,15 @@ import {
   useTheme,
 } from '@mui/material';
 import BedtimeRoundedIcon from '@mui/icons-material/BedtimeRounded';
+import BugReportRoundedIcon from '@mui/icons-material/BugReportRounded';
+import ContentCopyRoundedIcon from '@mui/icons-material/ContentCopyRounded';
+import DownloadRoundedIcon from '@mui/icons-material/DownloadRounded';
 import PowerSettingsNewRoundedIcon from '@mui/icons-material/PowerSettingsNewRounded';
 import { useTranslation } from 'react-i18next';
 import { apiFetch } from '../api/client';
 import { HelpBadge } from './HelpTip';
 import { useApp } from '../context/AppContext';
-import type { SleepLevelId, SleepStatus } from '../types/api';
+import type { SleepDiagStatus, SleepLevelId, SleepStatus } from '../types/api';
 
 const pad2 = (n: number) => String(Math.max(0, Math.floor(n))).padStart(2, '0');
 
@@ -63,6 +69,9 @@ function wakeReasonLabel(reason: string): string {
     case 'sms': return 'SMS';
     case 'manual': return 'Manual';
     case 'modem': return 'Modem';
+    case 'button': return 'Botão';
+    case 'busy': return 'Ocupado';
+    case 'error': return 'Falha S3';
     default: return reason || '--';
   }
 }
@@ -80,11 +89,19 @@ export const SleepPowerCard: React.FC = () => {
   const [mins, setMins] = useState(30);
   const [busy, setBusy] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [diagOpen, setDiagOpen] = useState(false);
+  const [diag, setDiag] = useState<SleepDiagStatus | null>(null);
+  const [diagIncludeMax, setDiagIncludeMax] = useState(true);
+  const [diagBusy, setDiagBusy] = useState(false);
 
   const loadStatus = useCallback(async () => {
     try {
-      const r: SleepStatus = await apiFetch('/api/power/sleep');
+      const [r, d] = await Promise.all([
+        apiFetch<SleepStatus>('/api/power/sleep'),
+        apiFetch<SleepDiagStatus>('/api/power/sleep/diag').catch(() => null),
+      ]);
       setStatus(r);
+      if (d) setDiag(d);
       if (r && !r.s3_supported) {
         setLevel('eco');
       }
@@ -95,9 +112,74 @@ export const SleepPowerCard: React.FC = () => {
 
   useEffect(() => {
     loadStatus();
-    const id = window.setInterval(loadStatus, 10000);
+    const intervalMs = diag?.running || diagOpen ? 3000 : 10000;
+    const id = window.setInterval(loadStatus, intervalMs);
     return () => window.clearInterval(id);
-  }, [loadStatus]);
+  }, [loadStatus, diag?.running, diagOpen]);
+
+  const startSleepDiag = async () => {
+    setDiagBusy(true);
+    try {
+      const res = await apiFetch<SleepDiagStatus>('/api/power/sleep/diag/start', {
+        method: 'POST',
+        body: JSON.stringify({ include_s3_max: diagIncludeMax }),
+      });
+      setDiag(res);
+      notify(t('hardware.sleepDiagRunning'), 'info');
+    } catch (e: unknown) {
+      notify(e instanceof Error ? e.message : String(e), 'error');
+    } finally {
+      setDiagBusy(false);
+    }
+  };
+
+  const downloadSleepDiagMd = async () => {
+    try {
+      const md = await apiFetch<string>('/api/power/sleep/diag/report.md');
+      const now = new Date();
+      const stamp = `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}-${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}`;
+      const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `nx620v-sleep-diag-${stamp}.md`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+    } catch (e: unknown) {
+      notify(e instanceof Error ? e.message : String(e), 'error');
+    }
+  };
+
+  const copySleepDiagMd = async () => {
+    try {
+      const md = await apiFetch<string>('/api/power/sleep/diag/report.md?inline=1');
+      let ok = false;
+      if (navigator.clipboard && window.isSecureContext) {
+        try {
+          await navigator.clipboard.writeText(md);
+          ok = true;
+        } catch {
+          ok = false;
+        }
+      }
+      if (!ok) {
+        const ta = document.createElement('textarea');
+        ta.value = md;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        ok = document.execCommand('copy');
+        ta.remove();
+      }
+      notify(ok ? t('hardware.sleepDiagCopied') : 'Não foi possível copiar automaticamente — use Baixar .md.', ok ? 'success' : 'warning');
+    } catch (e: unknown) {
+      notify(e instanceof Error ? e.message : String(e), 'error');
+    }
+  };
 
   const loaded = status !== null;
   const maxDays = status?.max_timer_days ?? 90;
@@ -437,29 +519,158 @@ export const SleepPowerCard: React.FC = () => {
           >
             <Typography
               variant="caption"
-              color="text.secondary"
+              color={last?.error ? 'warning.main' : 'text.secondary'}
               sx={{ fontFamily: theme.m3.monoFont }}
             >
               {last
-                ? t('hardware.sleepLastSummary', {
+                ? `${t('hardware.sleepLastSummary', {
                     level: last.level_label || last.level,
                     dur: formatSecondsCompact(last.duration_sec),
                     reason: wakeReasonLabel(last.wake_reason),
                     pdn: Number(last.pdn_sec ?? 0).toFixed(1),
-                  })
+                  })}${last.error ? ` · ${last.error}` : ''}`
                 : ''}
             </Typography>
-            <Button
-              variant="contained"
-              startIcon={<BedtimeRoundedIcon />}
-              disabled={!canSuspend}
-              onClick={() => setConfirmOpen(true)}
-            >
-              {t('hardware.sleepSuspendNow')}
-            </Button>
+            <Stack direction="row" spacing={1} justifyContent="flex-end" flexWrap="wrap" useFlexGap>
+              <Button
+                variant="outlined"
+                color={diag?.running ? 'warning' : diag?.has_report ? 'success' : 'inherit'}
+                startIcon={<BugReportRoundedIcon />}
+                onClick={() => setDiagOpen(true)}
+              >
+                {diag?.running
+                  ? `${t('hardware.sleepDiagBtn')}…`
+                  : diag?.has_report
+                    ? `${t('hardware.sleepDiagBtn')} · .md`
+                    : t('hardware.sleepDiagBtn')}
+              </Button>
+              <Button
+                variant="contained"
+                startIcon={<BedtimeRoundedIcon />}
+                disabled={!canSuspend || Boolean(diag?.running)}
+                onClick={() => setConfirmOpen(true)}
+              >
+                {t('hardware.sleepSuspendNow')}
+              </Button>
+            </Stack>
           </Stack>
         </Stack>
       </CardContent>
+
+      {/* Modal de diagnóstico de suspensão */}
+      <Dialog open={diagOpen} onClose={() => setDiagOpen(false)} maxWidth="sm" fullWidth>
+        <DialogTitle>{t('hardware.sleepDiagTitle')}</DialogTitle>
+        <DialogContent>
+          <Stack spacing={1.5} sx={{ pt: 0.5 }}>
+            <Typography variant="body2" color="text.secondary">
+              {t('hardware.sleepDiagDesc')}
+            </Typography>
+            <Alert severity="info">{t('hardware.sleepDiagWarn')}</Alert>
+            {diag && !diag.rtc_supported && (
+              <Alert severity="warning">{t('hardware.sleepDiagNoRtc')}</Alert>
+            )}
+            {s3Supported && !diag?.running && (
+              <Box>
+                <FormControlLabel
+                  control={
+                    <Checkbox
+                      checked={diagIncludeMax}
+                      onChange={(e) => setDiagIncludeMax(e.target.checked)}
+                    />
+                  }
+                  label={t('hardware.sleepDiagIncludeMax')}
+                />
+                <Typography variant="caption" color="text.secondary" sx={{ display: 'block', pl: 4, mt: -0.5 }}>
+                  {t('hardware.sleepDiagIncludeMaxHint')}
+                </Typography>
+              </Box>
+            )}
+
+            {diag?.running && (
+              <Stack spacing={0.75}>
+                <LinearProgress
+                  variant={diag.total_steps ? 'determinate' : 'indeterminate'}
+                  value={diag.total_steps ? Math.min(100, Math.round(((diag.step_index ?? 0) / diag.total_steps) * 100)) : 0}
+                />
+                <Typography variant="caption" color="text.secondary" sx={{ fontFamily: theme.m3.monoFont }}>
+                  {diag.current_step || t('hardware.sleepDiagRunning')}
+                </Typography>
+              </Stack>
+            )}
+
+            {diag?.steps && diag.steps.length > 0 && (
+              <Stack spacing={0.75}>
+                {diag.steps.map((st) => {
+                  const chipColor =
+                    st.status === 'ok'
+                      ? 'success'
+                      : st.status === 'warn'
+                        ? 'warning'
+                        : st.status === 'fail'
+                          ? 'error'
+                          : st.status === 'running'
+                            ? 'info'
+                            : 'default';
+                  return (
+                    <Box
+                      key={st.level}
+                      sx={{
+                        p: 1,
+                        borderRadius: 1.5,
+                        border: `1px solid ${theme.palette.divider}`,
+                      }}
+                    >
+                      <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={1}>
+                        <Typography variant="body2" fontWeight={600}>
+                          {st.label}
+                        </Typography>
+                        <Chip size="small" label={st.status.toUpperCase()} color={chipColor} />
+                      </Stack>
+                      {st.status !== 'pending' && st.status !== 'running' && st.status !== 'skipped' && (
+                        <Typography variant="caption" color="text.secondary" sx={{ fontFamily: theme.m3.monoFont, display: 'block', mt: 0.25 }}>
+                          {`${formatSecondsCompact(st.duration_sec)} · ${wakeReasonLabel(st.wake_reason || '')} · Wi-Fi ${st.wifi_sec.toFixed(1)}s · PDN ${st.pdn_sec.toFixed(1)}s${st.spurious_wakes ? ` · espúrios: ${st.spurious_wakes}` : ''}`}
+                        </Typography>
+                      )}
+                      {st.note && (
+                        <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.25 }}>
+                          {st.note}
+                        </Typography>
+                      )}
+                    </Box>
+                  );
+                })}
+              </Stack>
+            )}
+
+            {diag?.has_report && !diag.running && (
+              <Alert severity="success">
+                {t('hardware.sleepDiagReady')} ({Math.max(1, Math.round((diag.report_bytes ?? 0) / 1024))} KB sanitizado em RAM).
+              </Alert>
+            )}
+          </Stack>
+        </DialogContent>
+        <DialogActions sx={{ flexWrap: 'wrap', gap: 1 }}>
+          <Button onClick={() => setDiagOpen(false)}>{t('common.close')}</Button>
+          {diag?.has_report && !diag.running && (
+            <>
+              <Button variant="outlined" startIcon={<ContentCopyRoundedIcon />} onClick={copySleepDiagMd}>
+                {t('hardware.sleepDiagCopy')}
+              </Button>
+              <Button variant="contained" color="success" startIcon={<DownloadRoundedIcon />} onClick={downloadSleepDiagMd}>
+                {t('hardware.sleepDiagDownload')}
+              </Button>
+            </>
+          )}
+          <Button
+            variant={diag?.has_report ? 'outlined' : 'contained'}
+            startIcon={<BugReportRoundedIcon />}
+            disabled={diagBusy || Boolean(diag?.running) || !diag?.rtc_supported || Boolean(status?.sleeping)}
+            onClick={startSleepDiag}
+          >
+            {t('hardware.sleepDiagStart')}
+          </Button>
+        </DialogActions>
+      </Dialog>
 
       {/* Modal de confirmação */}
       <Dialog open={confirmOpen} onClose={() => setConfirmOpen(false)} maxWidth="xs" fullWidth>
